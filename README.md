@@ -16,7 +16,7 @@ Inspired by MSI Afterburner, sLimit is a highly customizable GUI overclocking to
 - Power limit management
 - GPU Undervolting (NVVDD/MSVDD rails, `allow_undervolt`)
 - Works on Wayland and X11
-- Highly customizable (See ![Customization wiki page](https://github.com/ssprea/ssprea-nvidia-control/wiki/Customization))
+- Highly customizable
 
 ## Screenshots
 
@@ -34,37 +34,9 @@ Enhanced GUI (GA102 silicon-tuner fork) — live telemetry, NVVDD/MSVDD rail rea
 
 ## Installation:
 
-### Ubuntu/Debian/Mint:
+Build from source — see [Building](#building) below.
 
-APT Repo available, follow instructions here: https://github.com/ssprea/snvctl-apt-repo/blob/main/README.md
-
-Deb packages available in releases.
-
-### Arch:
-
-There are two AUR packages available:
-
-Latest release version: https://aur.archlinux.org/packages/slimit-gpu
-
-Latest git commit: https://aur.archlinux.org/packages/slimit-gpu-git
-
-```
-git clone https://aur.archlinux.org/slimit-gpu.git
-cd slimit-gpu
-makepkg -si
-```
-
-
-With yay:
-
-```
-yay -S slimit-gpu
-```
-or
-
-```
-yay -S slimit-gpu-git
-```
+Deb packages: `make deb`, then `sudo dpkg -i <package_path>`.
 
 
 ### Windows:

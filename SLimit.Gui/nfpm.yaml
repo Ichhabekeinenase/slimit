@@ -9,7 +9,7 @@ release: ${PKGN}
 maintainer: "ssprea <ssprea@proton.me>"
 vendor: ssprea
 
-homepage: https://github.com/ssprea/slimit
+homepage: https://github.com/Ichhabekeinenase/slimit
 
 description: sLimit GPU control - Graphical Interface
 
