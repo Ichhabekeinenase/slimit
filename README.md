@@ -50,7 +50,7 @@ Latest git commit: https://aur.archlinux.org/packages/slimit-gpu-git
 
 ```
 git clone https://aur.archlinux.org/slimit-gpu.git
-cd ssprea-nvidia-control
+cd slimit-gpu
 makepkg -si
 ```
 
@@ -89,16 +89,16 @@ To build this tool you need to install Make and .NET SDK 10.0
 
 Build and install GUI , Daemon and CLI:
 ```bash
-  git clone https://github.com/ssprea/slimit-gpu.git
-  cd ssprea-nvidia-control
+  git clone https://github.com/Ichhabekeinenase/slimit.git
+  cd slimit
   make publish
   sudo make installall
 ```
 
 Build deb packages to install with dpkg:
 ```bash
-  git clone https://github.com/ssprea/slimit-gpu.git
-  cd ssprea-nvidia-control
+  git clone https://github.com/Ichhabekeinenase/slimit.git
+  cd slimit
   make deb
 ```
 The packages will be located in `slimit/SLimit.Gui/bin/Release/deb/` for the gui and `slimit/SLimit.Cli/bin/Release/deb/` for the cli.
