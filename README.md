@@ -7,9 +7,14 @@ Inspired by MSI Afterburner, sLimit is a highly customizable GUI overclocking to
 ## Features
 
 - Overclock profiles
-- Fan control and curve
+- Fan control and curves (mem-temp-based points; add/remove/apply/reset)
+- Fan temp-source selector (hottest auto / Core/Hotspot/Mem single / max-of-2 / auto-hottest)
+- Live fan-speed readout (%)
+- Dedicated Fan tab
+- Fan-curve auto-reset
 - Auto apply profile at startup
 - Power limit management
+- GPU Undervolting (NVVDD/MSVDD rails, `allow_undervolt`)
 - Works on Wayland and X11
 - Highly customizable (See ![Customization wiki page](https://github.com/ssprea/ssprea-nvidia-control/wiki/Customization))
 
@@ -27,10 +32,6 @@ Enhanced GUI (GA102 silicon-tuner fork) — live telemetry, NVVDD/MSVDD rail rea
 - NVidia proprietary driver 555+
 - AmdSMI
 
-## Future features:
-
-- GPU Undervolting
-  
 ## Installation:
 
 ### Ubuntu/Debian/Mint:
