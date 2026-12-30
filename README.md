@@ -114,3 +114,17 @@ undervolt path. Delta vs upstream tag 2.0.0: `LOCAL-CHANGES.diff`.
 **Companion repo:** https://github.com/Ichhabekeinenase/nv-tdp-unlocker-linux
 (TDP/UEFI unlocker: VBIOS power-limit override + GA102 silicon tuner + VIX
 loader). Credits: `CREDITS.md`.
+
+## Notice — Test environment & warranty (Disclaimer)
+
+**DE:** Verifiziert unter **Proxmox** mit **Zagitta GPU Unlock** — alles läuft
+in einer **Virtuellen Maschine** und wurde **nur so getestet**. Andere Setups
+(Bare-Metal, andere Hosts/Hypervisoren) **nicht** getestet. **Absolut keine
+Garantie** ("AS IS", ohne Mängelgewähr). Companion-Repo (gleicher Disclaimer,
+DE+EN): https://github.com/Ichhabekeinenase/nv-tdp-unlocker-linux
+
+**EN:** Verified under **Proxmox** with **Zagitta GPU Unlock** — everything runs
+in a **virtual machine** and was tested **only that way**. Other setups
+(bare-metal, other hosts/hypervisors) **not** tested. **Absolutely no
+warranty** ("AS IS", without warranty of any kind). Companion repo (same
+disclaimer, DE+EN): https://github.com/Ichhabekeinenase/nv-tdp-unlocker-linux
