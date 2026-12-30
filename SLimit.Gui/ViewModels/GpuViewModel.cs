@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Media;
@@ -142,6 +143,110 @@ public partial class GpuViewModel : ViewModelBase, IDisposable
 
         return true;
         // SnvctlCliTool.RunSudoCliCommand($"-p {limitMw}", DevicePciAddress) is not null;
+    }
+
+    // Tuner-knob bridge (NVAPI domain via daemon -> ga102_tuner_linux.py).
+    // Nullable args => only the knobs the caller sets are applied.
+    public bool ApplyTunerKnobs(int? xbarOffsetMhz, double? xbarRatio, int? mclkOffsetMhz,
+                                double? thermTargetC, double? nvvddTargetMv, double? msvddTargetMv,
+                                bool allowStockOcp, bool allowUndervolt)
+    {
+        if (Program.DaemonSession is null)
+            return false;
+
+        var req = new TunerKnobSetRequest { GpuId = DevicePciAddress };
+        if (xbarOffsetMhz.HasValue) req.XbarOffsetMhz = xbarOffsetMhz.Value;
+        if (xbarRatio.HasValue)     req.XbarRatio = xbarRatio.Value;
+        if (mclkOffsetMhz.HasValue) req.MclkOffsetMhz = mclkOffsetMhz.Value;
+        if (thermTargetC.HasValue)  req.ThermTargetC = thermTargetC.Value;
+        if (nvvddTargetMv.HasValue) req.NvvddTargetMv = nvvddTargetMv.Value;
+        if (msvddTargetMv.HasValue) req.MsvddTargetMv = msvddTargetMv.Value;
+        if (allowStockOcp)          req.AllowStockOcp = true;
+        if (allowUndervolt)         req.AllowUndervolt = true;
+
+        var reply = Program.DaemonSession.Client?.GpuApplyTunerKnobs(req);
+
+        Log.Information("Sent tuner knob request to daemon: GPU: {gpuId} XBAR:{xbar} ratio:{ratio} MCLK:{mclk} therm:{therm} NVVDD:{nvvdd} MSVDD:{msvdd}",
+            DevicePciAddress, xbarOffsetMhz, xbarRatio, mclkOffsetMhz, thermTargetC, nvvddTargetMv, msvddTargetMv);
+        if (reply is not null && reply.StatusCode != 0)
+        {
+            Log.Error("Error reply from daemon (tuner knobs): {replyMsg}", reply.Message);
+            return false;
+        }
+
+        return reply is not null && reply.StatusCode == 0;
+    }
+
+    public string? GetTunerTelemetryJson()
+    {
+        if (Program.DaemonSession is null)
+            return null;
+
+        var reply = Program.DaemonSession.Client?.GpuGetTunerTelemetry(new GpuIdMessage { GpuId = DevicePciAddress });
+        if (reply is not null && reply.StatusCode == 0)
+            return reply.TelemetryJson;
+
+        Log.Error("Error reply from daemon (tuner telemetry): {replyMsg}", reply?.Message);
+        return null;
+    }
+
+    // T14: fan speed by mem temp (daemon reads GDDR6X temp via tuner telemetry
+    // and maps it through an auto curve: 0% below ramp start -> target% at ramp end).
+    public bool ApplyMemTempFan(uint targetSpeedPct, uint rampStartC, uint rampEndC)
+    {
+        if (Program.DaemonSession?.Client is null)
+            return false;
+
+        var reply = Program.DaemonSession.Client.GpuApplyMemTempFan(new MemTempFanSetRequest()
+        {
+            GpuId = DevicePciAddress,
+            TargetSpeedPct = targetSpeedPct,
+            RampStartC = rampStartC,
+            RampEndC = rampEndC
+        });
+
+        Log.Information("Sent mem-temp fan request to daemon: GPU: {gpuId} target:{pct}% ramp:{start}..{end}C",
+            DevicePciAddress, targetSpeedPct, rampStartC, rampEndC);
+        if (reply is not null && reply.StatusCode != 0)
+        {
+            Log.Error("Error reply from daemon (mem-temp fan): {replyMsg}", reply.Message);
+            return false;
+        }
+
+        return reply is not null && reply.StatusCode == 0;
+    }
+
+    // T15: explicit temp->fan% curve points (user-friendly mem-temp fan editor).
+    // T19: tempSource (0=mem/1=highest/2=core/3=hotspot) + optional tempSource2 => max of both;
+    // 3 sources => caller passes tempSource=1 (highest).
+    public bool ApplyMemTempFanCurve(IEnumerable<(uint TempC, uint FanPct)> points, int tempSource = 1, int tempSource2 = -1)
+    {
+        if (Program.DaemonSession?.Client is null)
+            return false;
+
+        var req = new MemTempFanSetRequest { GpuId = DevicePciAddress, TempSource = (uint)tempSource };
+        if (tempSource2 >= 0) req.TempSource2 = (uint)tempSource2;
+        foreach (var (tempC, fanPct) in points)
+            req.CurvePoints.Add(new MemTempFanPoint { TempC = tempC, FanPct = fanPct });
+
+        var reply = Program.DaemonSession.Client.GpuApplyMemTempFan(req);
+
+        Log.Information("Sent mem-temp fan curve request to daemon: GPU: {gpuId} points: {n}",
+            DevicePciAddress, req.CurvePoints.Count);
+        if (reply is not null && reply.StatusCode != 0)
+        {
+            Log.Error("Error reply from daemon (mem-temp fan curve): {replyMsg}", reply.Message);
+            return false;
+        }
+
+        return reply is not null && reply.StatusCode == 0;
+    }
+
+    // T15: reset the memory (MCLK) offset back to 0 via the tuner knob bridge (NVAPI domain).
+    public bool ResetMclkOffset()
+    {
+        // Only MCLK is set; every other knob stays null so the daemon applies just MCLK=0.
+        return ApplyTunerKnobs(null, null, 0, null, null, null, false, false);
     }
 
     public bool ApplyAutoSpeedToAllFans()

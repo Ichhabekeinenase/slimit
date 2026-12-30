@@ -99,3 +99,18 @@ The packages will be located in `slimit/SLimit.Gui/bin/Release/deb/` for the gui
 
 You can install them using `sudo dpkg -i <package_path>`
 
+
+## Local enhancements (nv-tdp-unlocker-linux)
+
+This fork carries the Linux enhancements built for the **nv-tdp-unlocker-linux**
+project (tasks T12–T21): NVVDD/MSVDD voltage knobs via NVAPI (volt-rail wrapper,
+6.25-mV snap, clamps, OCP guard, readback), tuner-knob bridge
+(`GpuApplyTunerKnobs`/`GpuGetTunerTelemetry` → `ga102_tuner_linux.py` via
+`SLIMIT_TUNER_SCRIPT`), live telemetry, memory-temperature fan curves, fan
+reset + temp-source selector, GUI redesign (opaque theme, tab submenus, expert
+mode, German labels), OC profiles, XBAR ratio-clamp fix, mem-OC unified apply,
+undervolt path. Delta vs upstream tag 2.0.0: `LOCAL-CHANGES.diff`.
+
+**Companion repo:** https://github.com/Ichhabekeinenase/nv-tdp-unlocker-linux
+(TDP/UEFI unlocker: VBIOS power-limit override + GA102 silicon tuner + VIX
+loader). Credits: `CREDITS.md`.

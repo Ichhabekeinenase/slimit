@@ -18,6 +18,9 @@ service GpuControl {
     rpc SystemSaveStartupProfile (StartupProfileSaveMessage) returns (DaemonStatusReply);
     rpc SystemDeleteStartupProfile (GpuIdMessage) returns (DaemonStatusReply);
     rpc SystemGetStartupProfileInfo (GpuIdMessage) returns (StartupProfileStatusReply);
+    rpc GpuApplyTunerKnobs (TunerKnobSetRequest) returns (DaemonStatusReply);
+    rpc GpuGetTunerTelemetry (GpuIdMessage) returns (TunerTelemetryReply);
+    rpc GpuApplyMemTempFan (MemTempFanSetRequest) returns (DaemonStatusReply);
 }
 
 
@@ -106,4 +109,42 @@ message FanResetRequest {
 
 message GpuIdMessage {
     string gpu_id = 1;
+}
+
+// Tuner-knob bridge (NVAPI domain: XBAR / XBAR-ratio / MCLK / thermPol / NVVDD over+undervolt).
+// Optional fields => daemon applies only the knobs the client actually sets.
+message TunerKnobSetRequest {
+    string gpu_id = 1;
+    optional int32 xbar_offset_mhz = 2;   // hard-clamped 0..240
+    optional double xbar_ratio = 3;       // hard-clamped 0.95..1.05
+    optional int32 mclk_offset_mhz = 4;   // hard-clamped 0..1200
+    optional double therm_target_c = 5;   // hard-clamped 65..90
+    optional double nvvdd_target_mv = 6;  // NVVDD absolute target, over+undervolt (rail vmin..1125)
+    optional bool allow_stock_ocp = 7;    // allow >1100 mV NVVDD without Stage-2 OCP
+    optional bool allow_undervolt = 8;    // allow NVVDD undervolt below stock (down to rail vmin)
+    optional double msvdd_target_mv = 9;  // T14: MSVDD absolute target (rail vmin..1125 mV, 6.25 steps); UV shares allow_undervolt
+}
+
+// T14: fan control driven by GDDR6X/memory temperature (daemon reads tuner telemetry
+// gddr6x_c per tick; fan ramps 0% below ramp_start_c linearly to target_speed_pct at
+// ramp_end_c and holds target_speed_pct above it).
+message MemTempFanPoint {
+    uint32 temp_c = 1;   // memory (GDDR6X) temp in C
+    uint32 fan_pct = 2;  // fan speed % at this temp
+}
+
+message MemTempFanSetRequest {
+    string gpu_id = 1;
+    uint32 target_speed_pct = 2;   // fan speed % reached at ramp_end_c (0..100)
+    uint32 ramp_start_c = 3;       // mem temp (C) where the fan starts ramping from 0%
+    uint32 ramp_end_c = 4;         // mem temp (C) where the fan reaches target_speed_pct
+    repeated MemTempFanPoint curve_points = 5;  // T15: explicit temp->fan% curve points (overrides ramp when non-empty)
+    uint32 temp_source = 6;  // T18/T19: 0 = GDDR6X/mem, 1 = highest (max core/hotspot/GDDR6X), 2 = Core, 3 = Hotspot
+    optional uint32 temp_source2 = 7;  // T19: optional 2nd source => fan follows max(source1, source2). 3 sources => use temp_source=1 (highest)
+}
+
+message TunerTelemetryReply {
+    int32 status_code = 1;
+    string message = 2;
+    string telemetry_json = 3;   // raw tuner --status --json payload
 }

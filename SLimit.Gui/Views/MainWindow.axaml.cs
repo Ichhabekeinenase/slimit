@@ -93,6 +93,22 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
             if (ViewModel is null)
                 return;
             await  ViewModel.LoadedEvent(Design.IsDesignMode);
+
+            // T17: dynamic default size — clamp the window to the screen working area
+            // so the layout always fits and nothing gets clipped on smaller screens.
+            var topLevel = TopLevel.GetTopLevel(this);
+            var screen = topLevel?.Screens?.Primary;
+            if (screen is not null)
+            {
+                var wa = screen.WorkingArea;
+                var targetW = Math.Min(Width, Math.Max(MinWidth, wa.Width - 32));
+                var targetH = Math.Min(Height, Math.Max(MinHeight, wa.Height - 64));
+                if (targetW != Width || targetH != Height)
+                {
+                    Width = targetW;
+                    Height = targetH;
+                }
+            }
         };
         
         SizeChanged += async (_, e) =>

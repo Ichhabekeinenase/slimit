@@ -51,6 +51,7 @@
              <converters:PStateFriendlyNameConverter x:Key="PStateFriendlyNameConverter"/>
              <converters1:BytesConverter x:Key="BytesConverter"/>
              <converters:WattsConverter x:Key="WattsConverter"/>
+              <converters:EmptyNumericConverter x:Key="EmptyNumericConverter"/>
              
              <SolidColorBrush x:Key="SuccessBrush" Color="{DynamicResource SuccessColor}" />
              <SolidColorBrush x:Key="WarningBrush" Color="{DynamicResource WarningColor}" />

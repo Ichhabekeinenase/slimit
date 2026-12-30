@@ -1,0 +1,2972 @@
+diff --git a/GpuSSharp/Libs/Nvml/NvmlGpu.cs b/GpuSSharp/Libs/Nvml/NvmlGpu.cs
+index 0fa2fa4..4240f0e 100644
+--- a/GpuSSharp/Libs/Nvml/NvmlGpu.cs
++++ b/GpuSSharp/Libs/Nvml/NvmlGpu.cs
+@@ -1,4 +1,5 @@
+ using System.Text;
++using GpuSSharp.Libs.Nvapi;
+ using GpuSSharp.Libs.Nvml.NvmlTypes;
+ using GpuSSharp.Types;
+ 
+@@ -29,7 +30,7 @@ namespace GpuSSharp.Libs.Nvml;
+         private NvmlPciInfo PciInfo { get; set; }
+         public GpuVendor Vendor => GpuVendor.Nvidia;
+ 
+-        public GpuCapabilities Capabilities { get; } = new GpuCapabilities(GpuClockTuningMode.Offset, GpuClockTuningMode.Offset, false,false,true,true);
++        public GpuCapabilities Capabilities { get; }
+ 
+         private void ReadFixedProperties()
+         {
+@@ -136,7 +137,16 @@ namespace GpuSSharp.Libs.Nvml;
+             
+             //Read fixed values
+             ReadFixedProperties();
+-            
++
++            // NVVDD voltage-rail tuning via NVAPI (VoltVoltRails*) when available.
++            // Capabilities.GpuVoltageOffset gates the GUI voltage control; limits feed
++            // the NumericUpDown/Slider bounds. Offsets are mV above stock NVVDD
++            // (1081.25 mV), snapped to the 6.25 mV PWM step.
++            bool voltRails = NvapiVoltRails.IsAvailable;
++            Capabilities = new GpuCapabilities(GpuClockTuningMode.Offset, GpuClockTuningMode.Offset, voltRails, false, true, true);
++            VoltageCoreMinOffsetMv = 0;
++            VoltageCoreMaxOffsetMv = voltRails ? NvapiVoltRails.NvvddMaxOffsetMvNoOcp : 0;
++
+         }
+ 
+         public GpuMetrics GetMetrics()
+@@ -147,7 +157,21 @@ namespace GpuSSharp.Libs.Nvml;
+ 
+             var coreClockOffsets = GetClockOffsets(NvmlClockType.NVML_CLOCK_GRAPHICS, NvmlPStates.NVML_PSTATE_0).Item2;
+             var memClockOffsets = GetClockOffsets(NvmlClockType.NVML_CLOCK_MEM, NvmlPStates.NVML_PSTATE_0).Item2;
+-            
++
++            // Applied NVVDD offset (mV) read back from the NVAPI volt-rail control buffer.
++            int appliedCoreVoltOffsetMv = 0;
++            if (NvapiVoltRails.IsAvailable)
++            {
++                IntPtr voltGpu = NvapiVoltRails.GetGpuHandle(DeviceIndex);
++                if (voltGpu != IntPtr.Zero)
++                {
++                    lock (_voltLock)
++                    {
++                        appliedCoreVoltOffsetMv = NvapiVoltRails.ReadAppliedNvvddDeltaUv(voltGpu, _voltCtlBuf) / 1000;
++                    }
++                }
++            }
++
+             
+             return new GpuMetrics(
+                 GetCurrentClock(NvmlClockType.NVML_CLOCK_GRAPHICS).Item2,
+@@ -172,7 +196,8 @@ namespace GpuSSharp.Libs.Nvml;
+                 new GpuFansMetrics(GetFansSpeeds()),
+                 (uint)coreClockOffsets.ClockOffsetMHz,
+                 (uint)memClockOffsets.ClockOffsetMHz,
+-                0,0,0,0
++                0,0,
++                appliedCoreVoltOffsetMv, 0
+                 
+                 );
+         }
+@@ -231,11 +256,30 @@ namespace GpuSSharp.Libs.Nvml;
+             return SetPowerLimit(limitMw) == NvmlReturnCode.NVML_SUCCESS;
+         }
+ 
++        private readonly byte[] _voltCtlBuf = new byte[NvapiVoltRails.BUF_SIZE];
++        private readonly byte[] _voltStatBuf = new byte[NvapiVoltRails.BUF_SIZE];
++        private readonly object _voltLock = new();
++
+         public bool SetCoreVoltageOffset(int voltageOffset)
+         {
+-            return false;
+-            
+-            // throw new NotImplementedException("Voltage offset is currently not supported on NVidia GPUs");
++            if (!NvapiVoltRails.IsAvailable)
++                return false;
++
++            IntPtr gpu = NvapiVoltRails.GetGpuHandle(DeviceIndex);
++            if (gpu == IntPtr.Zero)
++                return false;
++
++            // voltageOffset = mV above stock NVVDD (1081.25 mV). Snapped to the
++            // 6.25 mV PWM step, clamped to [stock, 1125 mV]; >1100 mV needs the
++            // Stage-2 VIX OCP (refused here, mirrors the silicon tuner).
++            double targetMv = NvapiVoltRails.StockRelMv + voltageOffset;
++
++            lock (_voltLock)
++            {
++                var (ok, msg) = NvapiVoltRails.SetNvvddTargetMv(gpu, _voltCtlBuf, _voltStatBuf, targetMv);
++                Console.WriteLine($"NvmlGpu SetCoreVoltageOffset(offset={voltageOffset} mV, target={targetMv} mV): {msg}");
++                return ok;
++            }
+         }
+ 
+         public bool SetMemoryVoltageOffset(int voltageOffset)
+diff --git a/SLimit.Contracts/Protos/gpu_control.proto b/SLimit.Contracts/Protos/gpu_control.proto
+index 0a45701..805981c 100644
+--- a/SLimit.Contracts/Protos/gpu_control.proto
++++ b/SLimit.Contracts/Protos/gpu_control.proto
+@@ -18,6 +18,9 @@ service GpuControl {
+     rpc SystemSaveStartupProfile (StartupProfileSaveMessage) returns (DaemonStatusReply);
+     rpc SystemDeleteStartupProfile (GpuIdMessage) returns (DaemonStatusReply);
+     rpc SystemGetStartupProfileInfo (GpuIdMessage) returns (StartupProfileStatusReply);
++    rpc GpuApplyTunerKnobs (TunerKnobSetRequest) returns (DaemonStatusReply);
++    rpc GpuGetTunerTelemetry (GpuIdMessage) returns (TunerTelemetryReply);
++    rpc GpuApplyMemTempFan (MemTempFanSetRequest) returns (DaemonStatusReply);
+ }
+ 
+ 
+@@ -106,4 +109,42 @@ message FanResetRequest {
+ 
+ message GpuIdMessage {
+     string gpu_id = 1;
++}
++
++// Tuner-knob bridge (NVAPI domain: XBAR / XBAR-ratio / MCLK / thermPol / NVVDD over+undervolt).
++// Optional fields => daemon applies only the knobs the client actually sets.
++message TunerKnobSetRequest {
++    string gpu_id = 1;
++    optional int32 xbar_offset_mhz = 2;   // hard-clamped 0..240
++    optional double xbar_ratio = 3;       // hard-clamped 0.95..1.05
++    optional int32 mclk_offset_mhz = 4;   // hard-clamped 0..1200
++    optional double therm_target_c = 5;   // hard-clamped 65..90
++    optional double nvvdd_target_mv = 6;  // NVVDD absolute target, over+undervolt (rail vmin..1125)
++    optional bool allow_stock_ocp = 7;    // allow >1100 mV NVVDD without Stage-2 OCP
++    optional bool allow_undervolt = 8;    // allow NVVDD undervolt below stock (down to rail vmin)
++    optional double msvdd_target_mv = 9;  // T14: MSVDD absolute target (rail vmin..1125 mV, 6.25 steps); UV shares allow_undervolt
++}
++
++// T14: fan control driven by GDDR6X/memory temperature (daemon reads tuner telemetry
++// gddr6x_c per tick; fan ramps 0% below ramp_start_c linearly to target_speed_pct at
++// ramp_end_c and holds target_speed_pct above it).
++message MemTempFanPoint {
++    uint32 temp_c = 1;   // memory (GDDR6X) temp in C
++    uint32 fan_pct = 2;  // fan speed % at this temp
++}
++
++message MemTempFanSetRequest {
++    string gpu_id = 1;
++    uint32 target_speed_pct = 2;   // fan speed % reached at ramp_end_c (0..100)
++    uint32 ramp_start_c = 3;       // mem temp (C) where the fan starts ramping from 0%
++    uint32 ramp_end_c = 4;         // mem temp (C) where the fan reaches target_speed_pct
++    repeated MemTempFanPoint curve_points = 5;  // T15: explicit temp->fan% curve points (overrides ramp when non-empty)
++    uint32 temp_source = 6;  // T18/T19: 0 = GDDR6X/mem, 1 = highest (max core/hotspot/GDDR6X), 2 = Core, 3 = Hotspot
++    optional uint32 temp_source2 = 7;  // T19: optional 2nd source => fan follows max(source1, source2). 3 sources => use temp_source=1 (highest)
++}
++
++message TunerTelemetryReply {
++    int32 status_code = 1;
++    string message = 2;
++    string telemetry_json = 3;   // raw tuner --status --json payload
+ }
+\ No newline at end of file
+diff --git a/SLimit.Daemon/FanCurves.cs b/SLimit.Daemon/FanCurves.cs
+index 7ab96af..3e179cd 100644
+--- a/SLimit.Daemon/FanCurves.cs
++++ b/SLimit.Daemon/FanCurves.cs
+@@ -1,6 +1,8 @@
++using System;
+ using System.Collections.Concurrent;
+ using GpuSSharp.Libs.AmdSmi;
+ using GpuSSharp.Libs.Nvml;
++using GpuSSharp.Libs.Nvml.NvmlTypes;
+ using GpuSSharp.Types;
+ using Serilog;
+ 
+@@ -11,14 +13,14 @@ public static class FanCurves
+     public static readonly ConcurrentDictionary<string,Task> RunningFanProfilesTasks = new();
+     public static readonly ConcurrentDictionary<string,CancellationTokenSource> RunningFanProfilesCancelTokens = new();
+ 
+-    public static bool StartNewFanThread(int updateDelayMilliseconds,IGpu targetGpu, FanCurve fanCurve)
++    public static bool StartNewFanThread(int updateDelayMilliseconds,IGpu targetGpu, FanCurve fanCurve,int tempSource = 2,int tempSource2 = -1)
+     {
+         if (RunningFanProfilesCancelTokens.ContainsKey(targetGpu.DevicePciAddress))
+             StopFanThread(targetGpu.DevicePciAddress);
+         
+         var cts = new CancellationTokenSource();
+         
+-        var task = Task.Run(async () => await FanCurves.FanSpeedProfileThread(updateDelayMilliseconds,targetGpu,fanCurve,cts.Token),  cts.Token);
++        var task = Task.Run(async () => await FanCurves.FanSpeedProfileThread(updateDelayMilliseconds,targetGpu,fanCurve,cts.Token,tempSource,tempSource2),  cts.Token);
+ 
+         var success = true;
+         
+@@ -26,7 +28,7 @@ public static class FanCurves
+         success &= RunningFanProfilesCancelTokens.TryAdd(targetGpu.DevicePciAddress, cts);
+ 
+         if (success)
+-            Log.Information("Successfully started fan thread for GPU: {gpuId}", targetGpu.DevicePciAddress);
++            Log.Information("Successfully started fan thread for GPU: {gpuId} (temp source: {src})", targetGpu.DevicePciAddress, FanTempSourceName(tempSource, tempSource2));
+         else
+         {
+             Log.Error("Error while starting fan thread for GPU: {gpuId}",targetGpu.DevicePciAddress);
+@@ -48,8 +50,52 @@ public static class FanCurves
+         Log.Error("Cannot stop fan curve thread for gpu {gpuId}. Is it running?", gpuId);
+         return false;
+     }
++
++    // T19: resolve a fan temp source to a temperature (C). 0=GDDR6X/mem, 1=highest (max
++    // core/hotspot/GDDR6X), 2=Core (NVML), 3=Hotspot. Telemetry sources fall back to core.
++    private static double FanPickTemp(IGpu gpu, int source)
++    {
++        double core = gpu.GetMetrics().GpuTemperature;
++        switch (source)
++        {
++            case 0:
++            {
++                var m = GpuControlService.TryGetMemTempC();
++                return m ?? core;
++            }
++            case 1:
++            {
++                double mx = core;
++                var m = GpuControlService.TryGetMemTempC();
++                if (m.HasValue) mx = Math.Max(mx, m.Value);
++                var h = GpuControlService.TryGetHotspotTempC();
++                if (h.HasValue) mx = Math.Max(mx, h.Value);
++                return mx;
++            }
++            case 3:
++            {
++                var h = GpuControlService.TryGetHotspotTempC();
++                return h ?? core;
++            }
++            default:
++                return core;
++        }
++    }
++
++    private static string FanTempSourceName(int tempSource, int tempSource2)
++    {
++        string N(int s) => s switch
++        {
++            0 => "mem (GDDR6X)",
++            1 => "highest (max core/hotspot/GDDR6X)",
++            2 => "core (NVML)",
++            3 => "hotspot",
++            _ => "core"
++        };
++        return tempSource2 >= 0 ? $"{N(tempSource)} + {N(tempSource2)}" : N(tempSource);
++    }
+     
+-    public static async Task FanSpeedProfileThread(int updateDelayMilliseconds,IGpu targetGpu, FanCurve fanCurve,CancellationToken cancelToken)
++    public static async Task FanSpeedProfileThread(int updateDelayMilliseconds,IGpu targetGpu, FanCurve fanCurve,CancellationToken cancelToken,int tempSource = 2,int tempSource2 = -1)
+     {
+         int errorCounter = 0;
+         int errorQuitThreshold = 50;
+@@ -65,8 +111,18 @@ public static class FanCurves
+             
+             return;
+         }
+-        
+-        Log.Information("Starting fan curve thread for GPU: {gpuName}, update delay: {pollDelay}ms",targetGpu.Name,updateDelayMilliseconds);
++
++        // T14/T18/T19: MANUAL policy so nvmlDeviceSetFanSpeed takes effect whenever a
++        // non-core (mem/hotspot/highest/2nd) source drives the fan. Pure-core keeps NVML auto.
++        bool manualPolicy = (tempSource != 2) || (tempSource2 >= 0);
++        if (manualPolicy && targetGpu is NvmlGpu nvmlGpu)
++        {
++            nvmlGpu.ApplyPolicyToAllFans(NvmlFanControlPolicy.NVML_FAN_POLICY_MANUAL);
++            Log.Information("Fan control policy set to MANUAL for temp-source fan on GPU: {gpuId}", targetGpu.DevicePciAddress);
++        }
++
++        Log.Information("Starting fan curve thread for GPU: {gpuName}, update delay: {pollDelay}ms, temp source: {src}",
++            targetGpu.Name, updateDelayMilliseconds, FanTempSourceName(tempSource, tempSource2));
+         using var timer = new PeriodicTimer(
+             TimeSpan.FromMilliseconds(updateDelayMilliseconds));
+         
+@@ -74,21 +130,20 @@ public static class FanCurves
+         {
+             try
+             {
++                // T19: pick the selected temp source; with a 2nd source, follow the max of both.
++                uint currentTemp;
++                double picked = FanPickTemp(targetGpu, tempSource);
++                if (tempSource2 >= 0) picked = Math.Max(picked, FanPickTemp(targetGpu, tempSource2));
++                currentTemp = (uint)Math.Clamp((int)Math.Round(picked), 0, 100);
+ 
+-
+-                var latestMetrics = targetGpu.GetMetrics();
+-                var currentTemp = (uint)latestMetrics.GpuTemperature;
+-
+-                //get gpu temperature
++                //get temperature
+                 if (currentTemp == lastFanTemp)
+                 {
+                     Log.Debug("No temp change since last update. skipping");
+                     continue;
+                 }
+ 
+-
+-
+-                Log.Debug("Gpu temp: {gpuTemp}, Fan Speed: {fanSpeed}", currentTemp,
++                Log.Debug("Temp ({src}): {temp} C -> Fan Speed: {fanSpeed} %", FanTempSourceName(tempSource, tempSource2), currentTemp,
+                     fanCurve.GpuTempToFanSpeedMap[currentTemp]);
+                 if (!targetGpu.ApplySpeedToAllFans(fanCurve.GpuTempToFanSpeedMap[currentTemp]))
+                 {
+@@ -106,7 +161,7 @@ public static class FanCurves
+                     return;
+                 }
+ 
+-                lastFanTemp = (uint)latestMetrics.GpuTemperature;
++                lastFanTemp = currentTemp;
+             }
+             catch (Exception ex)
+             {
+diff --git a/SLimit.Daemon/GpuControlService.cs b/SLimit.Daemon/GpuControlService.cs
+index 133179d..ad3172e 100644
+--- a/SLimit.Daemon/GpuControlService.cs
++++ b/SLimit.Daemon/GpuControlService.cs
+@@ -1,7 +1,11 @@
++using System.Diagnostics;
++using System.Globalization;
+ using GpuSSharp.Libs.AmdSmi;
+ using GpuSSharp.Types;
+ using Grpc.Core;
+ using Newtonsoft.Json;
++using Newtonsoft.Json.Linq;
++using GpuSSharp.Libs.Nvml;
+ using Serilog;
+ using SLimit.Contracts;
+ using SLimit.Daemon.Types;
+@@ -336,4 +340,268 @@ public class GpuControlService : GpuControl.GpuControlBase
+                 "Unknown tune message type."))
+         };
+     }
++
++    // ---------------------------------------------------------------------
++    // Tuner-knob bridge (NVAPI domain): subprocess to ga102_tuner_linux.py.
++    // The daemon runs as root, so the tuner NVAPI setters need no pkexec here.
++    // ---------------------------------------------------------------------
++    // Resolved at startup: SLIMIT_TUNER_SCRIPT override first, then standard
++    // install locations, then the in-repo development checkout. No hardcoded
++    // user paths (portable repo / fresh-clone install).
++    private static string ResolveTunerScriptPath()
++    {
++        var fromEnv = Environment.GetEnvironmentVariable("SLIMIT_TUNER_SCRIPT");
++        if (!string.IsNullOrWhiteSpace(fromEnv) && File.Exists(fromEnv))
++            return fromEnv;
++        string[] candidates =
++        {
++            "/usr/local/lib/nv-tdp-unlocker/tuner-port/ga102_tuner_linux.py",
++            Path.Combine(Environment.GetEnvironmentVariable("HOME") ?? string.Empty,
++                         "nv-tdp-unlocker-linux", "tuner-port", "ga102_tuner_linux.py"),
++        };
++        foreach (var candidate in candidates)
++            if (File.Exists(candidate))
++                return candidate;
++        return candidates[0];
++    }
++    private static readonly string TunerScriptPath = ResolveTunerScriptPath();
++    internal static readonly string TunerScriptPathForFan = TunerScriptPath;
++    private static readonly object TunerTelemetryLock = new();
++    private static string? _cachedTelemetryJson;
++    private static DateTime _cachedTelemetryAt = DateTime.MinValue;
++    private static readonly TimeSpan TelemetryCacheTtl = TimeSpan.FromSeconds(1.0);
++
++    internal static (int ExitCode, string Stdout, string Stderr) RunTuner(params string[] extraArgs)
++    {
++        var psi = new ProcessStartInfo("python3")
++        {
++            RedirectStandardOutput = true,
++            RedirectStandardError = true,
++            UseShellExecute = false,
++        };
++        psi.ArgumentList.Add(TunerScriptPath);
++        foreach (var a in extraArgs) psi.ArgumentList.Add(a);
++        using var proc = Process.Start(psi)!;
++        string stdout = proc.StandardOutput.ReadToEnd();
++        string stderr = proc.StandardError.ReadToEnd();
++        proc.WaitForExit();
++        return (proc.ExitCode, stdout, stderr);
++    }
++
++    // T14: GDDR6X/memory temperature (C) from tuner telemetry (NVAPI domain). null on failure.
++    internal static double? TryGetMemTempC()
++    {
++        var (exitCode, stdout, stderr) = RunTuner("--status", "--json");
++        if (exitCode != 0 || string.IsNullOrWhiteSpace(stdout)) return null;
++        try
++        {
++            var d = JObject.Parse(stdout);
++            return (double?)d["telemetry"]?["gddr6x_c"];
++        }
++        catch
++        {
++            return null;
++        }
++    }
++
++    // T18: hotspot temperature (C) from tuner telemetry. null on failure.
++    internal static double? TryGetHotspotTempC()
++    {
++        var (exitCode, stdout, stderr) = RunTuner("--status", "--json");
++        if (exitCode != 0 || string.IsNullOrWhiteSpace(stdout)) return null;
++        try
++        {
++            var d = JObject.Parse(stdout);
++            return (double?)d["telemetry"]?["hotspot_c"];
++        }
++        catch
++        {
++            return null;
++        }
++    }
++
++    public override Task<DaemonStatusReply> GpuApplyTunerKnobs(
++        TunerKnobSetRequest request,
++        ServerCallContext context)
++    {
++        var args = new List<string> { "--no-watchdog" };
++        if (request.HasXbarOffsetMhz) args.AddRange(new[] { "--xbar", request.XbarOffsetMhz.ToString(CultureInfo.InvariantCulture) });
++        if (request.HasXbarRatio)     args.AddRange(new[] { "--xbar-ratio", request.XbarRatio.ToString("R", CultureInfo.InvariantCulture) });
++        if (request.HasMclkOffsetMhz) args.AddRange(new[] { "--mclk", request.MclkOffsetMhz.ToString(CultureInfo.InvariantCulture) });
++        if (request.HasThermTargetC)  args.AddRange(new[] { "--therm", request.ThermTargetC.ToString("R", CultureInfo.InvariantCulture) });
++        if (request.HasNvvddTargetMv) args.AddRange(new[] { "--nvdd-mv", request.NvvddTargetMv.ToString("R", CultureInfo.InvariantCulture) });
++        if (request.HasMsvddTargetMv) args.AddRange(new[] { "--msdd-mv", request.MsvddTargetMv.ToString("R", CultureInfo.InvariantCulture) });
++        if (request.HasAllowStockOcp && request.AllowStockOcp) args.Add("--allow-stock-ocp");
++        if (request.HasAllowUndervolt && request.AllowUndervolt) args.Add("--allow-undervolt");
++
++        Log.Information("Received Tuner Knob Apply Request for GPU: {gpuId} args: {args}", request.GpuId, string.Join(" ", args));
++
++        var (exitCode, stdout, stderr) = RunTuner(args.ToArray());
++        bool ok = exitCode == 0;
++        if (!ok) Log.Error("Tuner knob apply failed (rc={rc}): {err}", exitCode, stderr);
++
++        lock (TunerTelemetryLock) { _cachedTelemetryJson = null; }
++
++        return Task.FromResult(new DaemonStatusReply
++        {
++            StatusCode = ok ? 0 : 2,
++            Message = ok ? "Tuner knobs successfully applied" : $"Tuner apply failed (rc={exitCode}): {stderr.Trim()}"
++        });
++    }
++
++    public override Task<TunerTelemetryReply> GpuGetTunerTelemetry(
++        GpuIdMessage request,
++        ServerCallContext context)
++    {
++        lock (TunerTelemetryLock)
++        {
++            if (_cachedTelemetryJson != null && DateTime.UtcNow - _cachedTelemetryAt < TelemetryCacheTtl)
++            {
++                return Task.FromResult(new TunerTelemetryReply
++                {
++                    StatusCode = 0,
++                    Message = "cached",
++                    TelemetryJson = _cachedTelemetryJson
++                });
++            }
++        }
++
++        var (exitCode, stdout, stderr) = RunTuner("--status", "--json");
++        if (exitCode == 0 && !string.IsNullOrWhiteSpace(stdout))
++        {
++            lock (TunerTelemetryLock) { _cachedTelemetryJson = stdout; _cachedTelemetryAt = DateTime.UtcNow; }
++            return Task.FromResult(new TunerTelemetryReply
++            {
++                StatusCode = 0,
++                Message = "ok",
++                TelemetryJson = stdout
++            });
++        }
++
++        return Task.FromResult(new TunerTelemetryReply
++        {
++            StatusCode = 2,
++            Message = $"Tuner telemetry failed (rc={exitCode}): {stderr.Trim()}",
++            TelemetryJson = ""
++        });
++    }
++
++    // T14: fan speed controlled by GDDR6X/memory temperature. The daemon fan thread
++    // reads the mem temp from tuner telemetry (TryGetMemTempC) each tick and maps it
++    // through an auto curve: 0% below ramp_start_c, linear ramp to target_speed_pct at
++    // ramp_end_c, held above ramp_end_c.
++    public override Task<DaemonStatusReply> GpuApplyMemTempFan(
++        MemTempFanSetRequest request,
++        ServerCallContext context)
++    {
++        Log.Information("Received Mem-Temp Fan Apply Request for GPU: {gpuId} target: {pct}% ramp: {start}..{end} C points: {n}",
++            request.GpuId, request.TargetSpeedPct, request.RampStartC, request.RampEndC, request.CurvePoints.Count);
++
++        var gpu = Program.GpuService?.GetGpuByPcieId(request.GpuId);
++
++        if (gpu is null)
++        {
++            Log.Error("Could not find GPU with ID {gpuId}", request.GpuId);
++            return Task.FromResult(new DaemonStatusReply
++            {
++                StatusCode = 1,
++                Message = $"Requested GPU ID {request.GpuId} does not exist."
++            });
++        }
++
++        FanCurve fanCurve;
++
++        if (request.CurvePoints.Count > 0)
++        {
++            // T15: explicit temp->fan% curve points (user-friendly editor). Sort by temp,
++            // anchor 0% at/below the lowest point and hold the top speed above the highest.
++            var pts = request.CurvePoints
++                .OrderBy(p => p.TempC)
++                .ToList();
++            foreach (var p in pts)
++            {
++                if (p.TempC > 100 || p.FanPct > 100)
++                    return Task.FromResult(new DaemonStatusReply
++                    {
++                        StatusCode = 2,
++                        Message = "Invalid mem-temp fan curve point (temp/fan must be 0..100)."
++                    });
++            }
++
++            var curvePoints = new List<GpuSSharp.Libs.Nvml.FanCurvePoint>
++            {
++                new GpuSSharp.Libs.Nvml.FanCurvePoint(0, 0),
++            };
++            foreach (var p in pts)
++                curvePoints.Add(new GpuSSharp.Libs.Nvml.FanCurvePoint(p.TempC, p.FanPct));
++            // Hold the top fan speed for temps above the highest curve point.
++            var top = pts[pts.Count - 1];
++            if (top.TempC < 100)
++                curvePoints.Add(new GpuSSharp.Libs.Nvml.FanCurvePoint(100, top.FanPct));
++
++            fanCurve = new FanCurve(curvePoints.ToArray());
++            fanCurve.GenerateGpuTempToFanSpeedMap();
++        }
++        else
++        {
++            if (request.TargetSpeedPct > 100 || request.RampEndC > 100 || request.RampStartC >= request.RampEndC)
++            {
++                return Task.FromResult(new DaemonStatusReply
++                {
++                    StatusCode = 2,
++                    Message = "Invalid mem-temp fan params (target 0..100 %, ramp_start_c < ramp_end_c <= 100)."
++                });
++            }
++
++            // Auto curve on the mem-temp axis. The extra (100, target) point keeps the
++            // target speed for temps above the ramp end (the fan-curve map only fills
++            // between curve points).
++            fanCurve = new FanCurve(
++                new GpuSSharp.Libs.Nvml.FanCurvePoint(0, 0),
++                new GpuSSharp.Libs.Nvml.FanCurvePoint(request.RampStartC, 0),
++                new GpuSSharp.Libs.Nvml.FanCurvePoint(request.RampEndC, request.TargetSpeedPct),
++                new GpuSSharp.Libs.Nvml.FanCurvePoint(100, request.TargetSpeedPct));
++            fanCurve.GenerateGpuTempToFanSpeedMap();
++        }
++
++        // T19: temp_source — 0=GDDR6X/mem, 1=highest, 2=Core, 3=Hotspot; temp_source2 (optional) => max of both.
++        int tempSource = (int)request.TempSource;
++        int tempSource2 = request.HasTempSource2 ? (int)request.TempSource2 : -1;
++        var success = FanCurves.StartNewFanThread(1000, gpu, fanCurve, tempSource, tempSource2);
++
++        return Task.FromResult(new DaemonStatusReply
++        {
++            StatusCode = success ? 0 : 2,
++            Message = success ? "Mem-temp fan curve applied" : "Error while applying mem-temp fan curve"
++        });
++    }
++
++    // T14: stop the (mem-temp) fan thread and restore automatic fan control.
++    public override Task<DaemonStatusReply> GpuResetFan(
++        FanResetRequest request,
++        ServerCallContext context)
++    {
++        Log.Information("Received Fan Reset Request for GPU: {gpuId}", request.GpuId);
++
++        var gpu = Program.GpuService?.GetGpuByPcieId(request.GpuId);
++
++        if (gpu is null)
++        {
++            Log.Error("Could not find GPU with ID {gpuId}", request.GpuId);
++            return Task.FromResult(new DaemonStatusReply
++            {
++                StatusCode = 1,
++                Message = $"Requested GPU ID {request.GpuId} does not exist."
++            });
++        }
++
++        FanCurves.StopFanThread(gpu.DevicePciAddress);
++        var ok = gpu.ApplyAutoSpeedToAllFans();
++
++        return Task.FromResult(new DaemonStatusReply
++        {
++            StatusCode = ok ? 0 : 2,
++            Message = ok ? "Fan thread stopped + automatic fan control restored" : "Error while resetting fan"
++        });
++    }
+ }
+\ No newline at end of file
+diff --git a/SLimit.Daemon/StartupProfiles.cs b/SLimit.Daemon/StartupProfiles.cs
+index e9fd788..9ea1b89 100644
+--- a/SLimit.Daemon/StartupProfiles.cs
++++ b/SLimit.Daemon/StartupProfiles.cs
+@@ -98,7 +98,7 @@ public static class StartupProfiles
+             success &= gpu.SetMemTuning(profile.MemClockTune);
+             success &= gpu.SetGpuPowerLimit(profile.PowerLimitMw);
+             
+-            if (gpu.Vendor == GpuVendor.Amd)
++            if (gpu.Capabilities.GpuVoltageOffset)
+                 success &= gpu.SetCoreVoltageOffset(profile.CoreVoltageOffsetMv);
+             
+             if (success)
+diff --git a/SLimit.Gui/App.axaml b/SLimit.Gui/App.axaml
+index 0b0c478..221c5b6 100644
+--- a/SLimit.Gui/App.axaml
++++ b/SLimit.Gui/App.axaml
+@@ -51,6 +51,7 @@
+              <converters:PStateFriendlyNameConverter x:Key="PStateFriendlyNameConverter"/>
+              <converters1:BytesConverter x:Key="BytesConverter"/>
+              <converters:WattsConverter x:Key="WattsConverter"/>
++              <converters:EmptyNumericConverter x:Key="EmptyNumericConverter"/>
+              
+              <SolidColorBrush x:Key="SuccessBrush" Color="{DynamicResource SuccessColor}" />
+              <SolidColorBrush x:Key="WarningBrush" Color="{DynamicResource WarningColor}" />
+diff --git a/SLimit.Gui/ViewModels/GpuViewModel.cs b/SLimit.Gui/ViewModels/GpuViewModel.cs
+index cf2c8ed..ec0ff47 100644
+--- a/SLimit.Gui/ViewModels/GpuViewModel.cs
++++ b/SLimit.Gui/ViewModels/GpuViewModel.cs
+@@ -1,4 +1,5 @@
+ using System;
++using System.Collections.Generic;
+ using System.Threading;
+ using System.Threading.Tasks;
+ using Avalonia.Media;
+@@ -144,6 +145,110 @@ public partial class GpuViewModel : ViewModelBase, IDisposable
+         // SnvctlCliTool.RunSudoCliCommand($"-p {limitMw}", DevicePciAddress) is not null;
+     }
+ 
++    // Tuner-knob bridge (NVAPI domain via daemon -> ga102_tuner_linux.py).
++    // Nullable args => only the knobs the caller sets are applied.
++    public bool ApplyTunerKnobs(int? xbarOffsetMhz, double? xbarRatio, int? mclkOffsetMhz,
++                                double? thermTargetC, double? nvvddTargetMv, double? msvddTargetMv,
++                                bool allowStockOcp, bool allowUndervolt)
++    {
++        if (Program.DaemonSession is null)
++            return false;
++
++        var req = new TunerKnobSetRequest { GpuId = DevicePciAddress };
++        if (xbarOffsetMhz.HasValue) req.XbarOffsetMhz = xbarOffsetMhz.Value;
++        if (xbarRatio.HasValue)     req.XbarRatio = xbarRatio.Value;
++        if (mclkOffsetMhz.HasValue) req.MclkOffsetMhz = mclkOffsetMhz.Value;
++        if (thermTargetC.HasValue)  req.ThermTargetC = thermTargetC.Value;
++        if (nvvddTargetMv.HasValue) req.NvvddTargetMv = nvvddTargetMv.Value;
++        if (msvddTargetMv.HasValue) req.MsvddTargetMv = msvddTargetMv.Value;
++        if (allowStockOcp)          req.AllowStockOcp = true;
++        if (allowUndervolt)         req.AllowUndervolt = true;
++
++        var reply = Program.DaemonSession.Client?.GpuApplyTunerKnobs(req);
++
++        Log.Information("Sent tuner knob request to daemon: GPU: {gpuId} XBAR:{xbar} ratio:{ratio} MCLK:{mclk} therm:{therm} NVVDD:{nvvdd} MSVDD:{msvdd}",
++            DevicePciAddress, xbarOffsetMhz, xbarRatio, mclkOffsetMhz, thermTargetC, nvvddTargetMv, msvddTargetMv);
++        if (reply is not null && reply.StatusCode != 0)
++        {
++            Log.Error("Error reply from daemon (tuner knobs): {replyMsg}", reply.Message);
++            return false;
++        }
++
++        return reply is not null && reply.StatusCode == 0;
++    }
++
++    public string? GetTunerTelemetryJson()
++    {
++        if (Program.DaemonSession is null)
++            return null;
++
++        var reply = Program.DaemonSession.Client?.GpuGetTunerTelemetry(new GpuIdMessage { GpuId = DevicePciAddress });
++        if (reply is not null && reply.StatusCode == 0)
++            return reply.TelemetryJson;
++
++        Log.Error("Error reply from daemon (tuner telemetry): {replyMsg}", reply?.Message);
++        return null;
++    }
++
++    // T14: fan speed by mem temp (daemon reads GDDR6X temp via tuner telemetry
++    // and maps it through an auto curve: 0% below ramp start -> target% at ramp end).
++    public bool ApplyMemTempFan(uint targetSpeedPct, uint rampStartC, uint rampEndC)
++    {
++        if (Program.DaemonSession?.Client is null)
++            return false;
++
++        var reply = Program.DaemonSession.Client.GpuApplyMemTempFan(new MemTempFanSetRequest()
++        {
++            GpuId = DevicePciAddress,
++            TargetSpeedPct = targetSpeedPct,
++            RampStartC = rampStartC,
++            RampEndC = rampEndC
++        });
++
++        Log.Information("Sent mem-temp fan request to daemon: GPU: {gpuId} target:{pct}% ramp:{start}..{end}C",
++            DevicePciAddress, targetSpeedPct, rampStartC, rampEndC);
++        if (reply is not null && reply.StatusCode != 0)
++        {
++            Log.Error("Error reply from daemon (mem-temp fan): {replyMsg}", reply.Message);
++            return false;
++        }
++
++        return reply is not null && reply.StatusCode == 0;
++    }
++
++    // T15: explicit temp->fan% curve points (user-friendly mem-temp fan editor).
++    // T19: tempSource (0=mem/1=highest/2=core/3=hotspot) + optional tempSource2 => max of both;
++    // 3 sources => caller passes tempSource=1 (highest).
++    public bool ApplyMemTempFanCurve(IEnumerable<(uint TempC, uint FanPct)> points, int tempSource = 1, int tempSource2 = -1)
++    {
++        if (Program.DaemonSession?.Client is null)
++            return false;
++
++        var req = new MemTempFanSetRequest { GpuId = DevicePciAddress, TempSource = (uint)tempSource };
++        if (tempSource2 >= 0) req.TempSource2 = (uint)tempSource2;
++        foreach (var (tempC, fanPct) in points)
++            req.CurvePoints.Add(new MemTempFanPoint { TempC = tempC, FanPct = fanPct });
++
++        var reply = Program.DaemonSession.Client.GpuApplyMemTempFan(req);
++
++        Log.Information("Sent mem-temp fan curve request to daemon: GPU: {gpuId} points: {n}",
++            DevicePciAddress, req.CurvePoints.Count);
++        if (reply is not null && reply.StatusCode != 0)
++        {
++            Log.Error("Error reply from daemon (mem-temp fan curve): {replyMsg}", reply.Message);
++            return false;
++        }
++
++        return reply is not null && reply.StatusCode == 0;
++    }
++
++    // T15: reset the memory (MCLK) offset back to 0 via the tuner knob bridge (NVAPI domain).
++    public bool ResetMclkOffset()
++    {
++        // Only MCLK is set; every other knob stays null so the daemon applies just MCLK=0.
++        return ApplyTunerKnobs(null, null, 0, null, null, null, false, false);
++    }
++
+     public bool ApplyAutoSpeedToAllFans()
+     {
+         if (Program.DaemonSession is null)
+diff --git a/SLimit.Gui/ViewModels/MainWindowViewModel.cs b/SLimit.Gui/ViewModels/MainWindowViewModel.cs
+index 3e43f9a..4d7be18 100644
+--- a/SLimit.Gui/ViewModels/MainWindowViewModel.cs
++++ b/SLimit.Gui/ViewModels/MainWindowViewModel.cs
+@@ -1,4 +1,5 @@
+ ﻿using System;
++using System.Collections.Generic;
+ using System.Collections.ObjectModel;
+ using System.Diagnostics;
+ using System.Diagnostics.CodeAnalysis;
+@@ -10,6 +11,7 @@ using System.Threading;
+ using System.Threading.Tasks;
+ using System.Windows.Input;
+ using Avalonia;
++using Avalonia.Threading;
+ using CommunityToolkit.Mvvm.ComponentModel;
+ using CommunityToolkit.Mvvm.Input;
+ using DynamicData;
+@@ -71,13 +73,106 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
+     [ObservableProperty] private string _currentNvidiaDriverVersion = "Unknown";
+     [ObservableProperty] private bool _isFanCurveIncludedInProfileChecked = true;
+     // [ObservableProperty] private OcProfile? _tunerCurrentEditingProfile;
+-    [ObservableProperty] private ulong _tunerCurrentCoreOffset;
++    // T18: int (not ulong) — NumericUpDown feeds double?; null-safe via EmptyNumericConverter.
++    [ObservableProperty] private int _tunerCurrentCoreOffset;
+     [ObservableProperty] private ulong _tunerCurrentCoreMinClock;
+-    [ObservableProperty] private ulong _tunerCurrentMemoryOffset;
++    [ObservableProperty] private int _tunerCurrentMemoryOffset;
+     [ObservableProperty] private ulong _tunerCurrentMemoryMinClock;
+     [ObservableProperty] private uint _tunerCurrentPowerLimitMw;
+     [ObservableProperty] private int _tunerCurrentVoltageOffsetMv;
+     [ObservableProperty] private string _tunerCurrentProfileName = "";
++
++    // Tuner-knob bridge (NVAPI domain via daemon -> ga102_tuner_linux.py).
++    [ObservableProperty] private int _tunerXbarOffsetMhz;
++    [ObservableProperty] private double _tunerXbarRatio = 0.95;
++    [ObservableProperty] private int _tunerMclkOffsetMhz;
++    [ObservableProperty] private double _tunerThermTargetC = 83.0;
++    [ObservableProperty] private double _tunerNvvddTargetMv = 1081.25;
++    [ObservableProperty] private bool _tunerAllowStockOcp;
++    [ObservableProperty] private bool _tunerAllowUndervolt;
++    // T14: MSVDD rail target (daemon -> tuner --msdd-mv; undervolt shares TunerAllowUndervolt).
++    [ObservableProperty] private double _tunerMsvddTargetMv = 1081.25;
++    // T19: undervolt lowers the knob floor to the rail vmin (NVVDD 712.5 / MSVDD 731.25);
++    // stock = 1081. Bound to the NumericUpDown Minimum so <1081 becomes reachable with UV on.
++    [ObservableProperty] private double _tunerNvvddMinMv = 1081.0;
++    [ObservableProperty] private double _tunerMsvddMinMv = 1081.0;
++
++    partial void OnTunerAllowUndervoltChanged(bool value)
++    {
++        TunerNvvddMinMv = value ? 712.5 : 1081.0;
++        TunerMsvddMinMv = value ? 731.25 : 1081.0;
++    }
++
++    // T14: fan speed by mem temp (daemon reads GDDR6X temp via tuner telemetry).
++    [ObservableProperty] private uint _fanMemTempTargetPct = 40;
++    [ObservableProperty] private uint _fanMemTempRampStartC = 55;
++    [ObservableProperty] private uint _fanMemTempRampEndC = 90;
++
++    // T18: fan policy — follow the HIGHEST temp (max of core/hotspot/GDDR6X).
++    // T19: fan temp-source selection — 3 checkboxes; 1=single, 2=max(2), 3=auto→highest.
++    [ObservableProperty] private bool _fanSourceCore = true;
++    [ObservableProperty] private bool _fanSourceHotspot = true;
++    [ObservableProperty] private bool _fanSourceMem = true;
++
++    // Startup-sync flags: knob inputs get seeded from live values once per session.
++    private bool _knobsSyncedFromTelemetry;
++    private bool _powerLimitSynced;
++
++    // Tuner live telemetry (parsed from daemon GpuGetTunerTelemetry).
++    [ObservableProperty] private double _telemGpcMhz;
++    [ObservableProperty] private double _telemXbarMhz;
++    [ObservableProperty] private double _telemSysMhz;
++    [ObservableProperty] private double _telemDramMhz;
++    [ObservableProperty] private double _telemNvvddMv;
++    // T18: actual rail voltage (curr_mv) — reporting vs. target (rel_mv).
++    [ObservableProperty] private double _telemNvvddCurrMv;
++    [ObservableProperty] private double _telemNvvddMaxMv;
++    [ObservableProperty] private double _telemMsvddMv;
++    // T18: actual rail voltage (curr_mv) — reporting vs. target (rel_mv).
++    [ObservableProperty] private double _telemMsvddCurrMv;
++    [ObservableProperty] private double _telemMsvddMaxMv;
++    [ObservableProperty] private double _telemGddr6xC;
++    [ObservableProperty] private double _telemTgpW;
++    [ObservableProperty] private double _telemNvvddA;
++    [ObservableProperty] private double _telemMsvddA;
++    // T19: live readout of tuner knobs the expert tab adjusts (actual set values, telemetry poll).
++    [ObservableProperty] private double _telemXbarOffsetMhz;
++    [ObservableProperty] private double _telemXbarRatio;
++    [ObservableProperty] private double _telemMclkOffsetMhz;
++    [ObservableProperty] private double _telemThermTargetC;
++    [ObservableProperty] private bool _telemAvailable;
++
++    // T18: status page — power limit in W and fan speed % (live, Afterburner-style).
++    [ObservableProperty] private double _telemPowerLimitW;
++    [ObservableProperty] private uint _telemFanPct;
++
++    // T15: expert mode toggle (deep raw controls) + GPU hotspot telemetry.
++    [ObservableProperty] private bool _isExpertMode;
++    [ObservableProperty] private double _telemHotspotC;
++
++    // T16: main tab navigation (Übersicht/Tuning/Fan/Telemetrie/Experte).
++    [ObservableProperty] private int _selectedMainTab;
++
++    partial void OnIsExpertModeChanged(bool value)
++    {
++        // T18: Experte tab = index 3 (Status/Tuning/Fan/Experte); keep the selection valid.
++        if (!value && SelectedMainTab >= 3)
++            SelectedMainTab = 0;
++    }
++
++    // T15: user-friendly mem-temp fan curve editor (temp C -> fan % points).
++    // Sensible default curve; user edits points in the GUI.
++    [ObservableProperty] private ObservableCollection<MemTempFanPointViewModel> _memTempFanPoints = new()
++    {
++        new MemTempFanPointViewModel(40, 30),
++        new MemTempFanPointViewModel(60, 50),
++        new MemTempFanPointViewModel(75, 75),
++        new MemTempFanPointViewModel(85, 100),
++    };
++
++    // T15: currently selected curve point (for the remove button in the editor).
++    [ObservableProperty] private MemTempFanPointViewModel? _selectedMemTempFanPoint;
++
+     [ObservableProperty] private string _currentlyLoadedGuiName = "Default";
+     [ObservableProperty] private string _selectedLocalizerLang = "it";
+     [ObservableProperty] private ObservableCollection<string> _localizerLangs = new (["it","en"]);
+@@ -383,6 +478,9 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
+         IsTunerMemOverdrive = SelectedGpu?.Capabilities.MemoryClockTuningMode == GpuClockTuningMode.Overdrive;
+         
+         IsTunerMemRange = SelectedGpu?.Capabilities.MemoryClockTuningMode == GpuClockTuningMode.ClockRange;
++
++        // Start live tuner telemetry polling (clocks/voltages/temps/power via daemon -> tuner).
++        StartTunerTelemetryPolling(value);
+         
+         
+         
+@@ -394,9 +492,18 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
+             if (args is not GpuMetricsUpdatedEventArgs gpuMetricsArgs) return;
+ 
+             var gpuMetrics = gpuMetricsArgs.NewMetrics;
+-            
+-            
+-            
++
++            // T18: status-page live values — power limit in W, fan speed in %.
++            TelemPowerLimitW = gpuMetrics.PowerLimitCurrentMilliW / 1000.0;
++            TelemFanPct = gpuMetrics.FansSpeedPercent.Fan0Speed;
++
++            // T14 startup sync: power-limit knob reflects the LIVE NVML power limit once.
++            if (!_powerLimitSynced && gpuMetrics.PowerLimitCurrentMilliW > 0)
++            {
++                _powerLimitSynced = true;
++                TunerCurrentPowerLimitMw = gpuMetrics.PowerLimitCurrentMilliW;
++            }
++
+             lock (GraphSyncObject)
+             {
+                 
+@@ -419,6 +526,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
+         await MessageBoxManager.GetMessageBoxStandard("Coming soon!", $"{featureName}: Coming Soon!",ButtonEnum.Ok,Icon.Forbidden).ShowAsync();
+     }
+     
++    [RelayCommand]
+     public void ResetTunerOptions()
+     {
+         if (SelectedGpu is null)
+@@ -437,6 +545,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
+     }
+     
+     
++    [RelayCommand]
+     public async Task DeleteSelectedFanProfile()
+     {
+         if (SelectedFanCurve is null)
+@@ -481,6 +590,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
+ 
+     
+     
++    [RelayCommand]
+     public async Task SaveTempTunerSettingsToProfileAndUpdateFileAsync()
+     {
+         if (string.IsNullOrEmpty(TunerCurrentProfileName) || string.IsNullOrWhiteSpace(TunerCurrentProfileName))
+@@ -516,14 +626,14 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
+         
+         
+         if (tunerCurrentEditingProfile.GpuClockTune is GpuClockTune.ClockRange range)
+-            TunerCurrentCoreOffset = range.MaxMhz;
++            TunerCurrentCoreOffset = (int)range.MaxMhz;
+         if (tunerCurrentEditingProfile.GpuClockTune is GpuClockTune.Offset offset)
+-            TunerCurrentCoreOffset = (ulong)offset.OffsetMhz;
++            TunerCurrentCoreOffset = (int)offset.OffsetMhz;
+         
+         if (tunerCurrentEditingProfile.MemClockTune is GpuClockTune.ClockRange rangem)
+-            TunerCurrentMemoryOffset = rangem.MaxMhz;
++            TunerCurrentMemoryOffset = (int)rangem.MaxMhz;
+         if (tunerCurrentEditingProfile.MemClockTune is GpuClockTune.Offset offsetm)
+-            TunerCurrentMemoryOffset = (ulong)offsetm.OffsetMhz;
++            TunerCurrentMemoryOffset = (int)offsetm.OffsetMhz;
+         
+         TunerCurrentVoltageOffsetMv = tunerCurrentEditingProfile.CoreVoltageOffsetMv;
+         
+@@ -596,6 +706,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
+     }
+     
+ 
++    [RelayCommand]
+     public async Task OnLoadProfileButtonClicked()
+     {
+         if (SelectedGpu is null)
+@@ -936,6 +1047,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
+     }
+     
+ 
++    [RelayCommand]
+     public async Task DeleteOcProfile()
+     {
+         if (SelectedOcProfile is null)
+@@ -961,11 +1073,248 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
+         await OcProfileParameterApplyCommand(SelectedOcProfile);
+     }
+ 
++    [RelayCommand]
+     public async Task ApplyTempTunerSettings()
+     {
+         
+         await OcProfileParameterApplyCommand(new OcProfile(TunerCurrentProfileName, TunerCoreValueToClockTune(),
+             TunerMemoryValueToClockTune(), TunerCurrentPowerLimitMw,TunerCurrentVoltageOffsetMv,0, IsFanCurveIncludedInProfileChecked ? SelectedFanCurve?.BaseFanCurve : null));
++        // T20: Mem-OC (MCLK offset) folded into the main apply — the unified "Anwenden"
++        // applies all pending tuning changes (incl. Speichertakt/MCLK); no separate button.
++        // Tuner MCLK domain (rail write), consistent with the working Mem-OC path.
++        if (SelectedGpu is not null)
++        {
++            var gpu = SelectedGpu;
++            await Task.Run(() => gpu.ApplyTunerKnobs(null, null, TunerMclkOffsetMhz, null, null, null, false, false));
++        }
++    }
++
++    // Tuner-knob bridge apply (NVAPI domain via daemon -> ga102_tuner_linux.py).
++    [RelayCommand]
++    public async Task ApplyTunerKnobs()
++    {
++        if (SelectedGpu is null) return;
++
++        var gpu = SelectedGpu;
++        // T20: clamp XBAR ratio to the tuner hard-clamp [0.95, 1.05]. Telemetry readback can
++        // seed 0.94995 (real register value) which the tuner REFUSES -> whole apply dies and
++        // the XBAR offset never applies ("nichts passiert").
++        double ratio = Math.Clamp(TunerXbarRatio, 0.95, 1.05);
++        await Task.Run(() => gpu.ApplyTunerKnobs(
++            TunerXbarOffsetMhz, ratio, TunerMclkOffsetMhz,
++            TunerThermTargetC, TunerNvvddTargetMv, TunerMsvddTargetMv,
++            TunerAllowStockOcp, TunerAllowUndervolt));
++    }
++
++    // T17: apply ONLY the MCLK (memory clock) offset knob — from the main Tuning
++    // tab, so MemClock is a regular tuning control (not expert-gated).
++    [RelayCommand]
++    public async Task ApplyMemClockOffset()
++    {
++        if (SelectedGpu is null) return;
++        var gpu = SelectedGpu;
++        await Task.Run(() => gpu.ApplyTunerKnobs(null, null, TunerMclkOffsetMhz, null, null, null, false, false));
++    }
++
++    // T18: "Alles auf Stock" — reset ALL tuner knobs to stock (tuner --reset values:
++    // XBAR=0, XBAR-ratio=0.95, MCLK=0, NVVDD/MSVDD=1081.25 mV, therm=83 °C).
++    // Power-limit stays in the VBIOS/NVML domain (not a tuner knob) — documented.
++    [RelayCommand]
++    public async Task ResetAllToStock()
++    {
++        if (SelectedGpu is null) return;
++        var gpu = SelectedGpu;
++        await Task.Run(() => gpu.ApplyTunerKnobs(0, 0.95, 0, 83.0, 1081.25, 1081.25, false, false));
++        await Dispatcher.UIThread.InvokeAsync(() =>
++        {
++            TunerXbarOffsetMhz = 0;
++            TunerXbarRatio = 0.95;
++            TunerMclkOffsetMhz = 0;
++            TunerThermTargetC = 83.0;
++            TunerNvvddTargetMv = 1081.25;
++            TunerMsvddTargetMv = 1081.25;
++        });
++    }
++
++    // T14: mem-temp fan apply/reset.
++    [RelayCommand]
++    public async Task ApplyMemTempFan()
++    {
++        if (SelectedGpu is null) return;
++        var gpu = SelectedGpu;
++        await Task.Run(() => gpu.ApplyMemTempFan(FanMemTempTargetPct, FanMemTempRampStartC, FanMemTempRampEndC));
++    }
++
++    [RelayCommand]
++    public async Task ResetMemTempFan()
++    {
++        if (SelectedGpu is null) return;
++        var gpu = SelectedGpu;
++        await Task.Run(() => gpu.ApplyAutoSpeedToAllFans());
++    }
++
++    // T15: user-friendly mem-temp fan curve editor (temp C -> fan % points).
++    [RelayCommand]
++    public void AddMemTempFanPoint()
++    {
++        uint maxTemp = MemTempFanPoints.Count > 0 ? MemTempFanPoints.Max(p => p.TempC) : 0;
++        uint newTemp = Math.Min(100, maxTemp + 5);
++        MemTempFanPoints.Add(new MemTempFanPointViewModel(newTemp, 50));
++    }
++
++    [RelayCommand]
++    public void RemoveMemTempFanPoint(MemTempFanPointViewModel? point)
++    {
++        if (point is not null)
++            MemTempFanPoints.Remove(point);
++    }
++
++    [RelayCommand]
++    public async Task ApplyMemTempFanCurve()
++    {
++        if (SelectedGpu is null) return;
++        var gpu = SelectedGpu;
++        var points = MemTempFanPoints
++            .OrderBy(p => p.TempC)
++            .Select(p => (p.TempC, p.FanPct))
++            .ToList();
++        if (points.Count == 0) return;
++        // T19: source selection — 1=single, 2=max(2), 3=auto→highest (temp_source=1).
++        var picked = new List<int>();
++        if (FanSourceCore) picked.Add(2);
++        if (FanSourceHotspot) picked.Add(3);
++        if (FanSourceMem) picked.Add(0);
++        int tempSource, tempSource2 = -1;
++        if (picked.Count == 0) tempSource = 1;                       // fallback: highest
++        else if (picked.Count == 1) tempSource = picked[0];          // single source
++        else if (picked.Count == 2) { tempSource = picked[0]; tempSource2 = picked[1]; }  // max of 2
++        else tempSource = 1;                                         // 3 sources → auto-switch highest
++        await Task.Run(() => gpu.ApplyMemTempFanCurve(points, tempSource, tempSource2));
++    }
++
++    // T15: reset the memory (MCLK) offset back to 0 (NVAPI tuner domain).
++    [RelayCommand]
++    public async Task ResetMemClockOffset()
++    {
++        if (SelectedGpu is null) return;
++        var gpu = SelectedGpu;
++        await Task.Run(() => gpu.ResetMclkOffset());
++    }
++
++    private CancellationTokenSource? _telemetryCts;
++
++    private void StartTunerTelemetryPolling(GpuViewModel gpu)
++    {
++        _telemetryCts?.Cancel();
++        _telemetryCts = new CancellationTokenSource();
++        var ct = _telemetryCts.Token;
++
++        _ = Task.Run(async () =>
++        {
++            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1.0));
++            while (await timer.WaitForNextTickAsync(ct))
++            {
++                string? json;
++                try { json = await Task.Run(() => gpu.GetTunerTelemetryJson(), ct); }
++                catch { json = null; }
++
++                if (json is null)
++                {
++                    await Dispatcher.UIThread.InvokeAsync(() => TelemAvailable = false);
++                    continue;
++                }
++
++                try
++                {
++                    var d = JObject.Parse(json);
++                    var clocks = d["clocks"];
++                    var volt = d["volt_status"];
++                    var tele = d["telemetry"];
++
++                    double gpc = (double?)clocks?["GPC"]?["prog_mhz"] ?? 0;
++                    double xbar = (double?)clocks?["XBAR"]?["prog_mhz"] ?? 0;
++                    double sys = (double?)clocks?["SYS"]?["prog_mhz"] ?? 0;
++                    double dram = (double?)clocks?["DRAM"]?["prog_mhz"] ?? 0;
++                    double nvvdd = (double?)volt?["NVVDD"]?["rel_mv"] ?? 0;
++                    double nvvddCurr = (double?)volt?["NVVDD"]?["curr_mv"] ?? 0;
++                    double nvvddMax = (double?)volt?["NVVDD"]?["max_mv"] ?? 0;
++                    double msvdd = (double?)volt?["MSVDD"]?["rel_mv"] ?? 0;
++                    double msvddCurr = (double?)volt?["MSVDD"]?["curr_mv"] ?? 0;
++                    double msvddMax = (double?)volt?["MSVDD"]?["max_mv"] ?? 0;
++                    double gddr6x = (double?)tele?["gddr6x_c"] ?? 0;
++                    double hotspot = (double?)tele?["hotspot_c"] ?? 0;
++                    double tgp = (double?)tele?["tgp_w"] ?? 0;
++                    double nvvddA = (double?)tele?["ch19_nvvdd_a"] ?? 0;
++                    double msvddA = (double?)tele?["ch20_msvdd_a"] ?? 0;
++                    // T19: live readout of tuner knob actuals (XBAR offset/ratio, MCLK offset, therm target).
++                    double xbarOffKhz = (double?)d["clkdom_xbar"]?["freq_khz"] ?? 0;
++                    double xbarRatioVal = (double?)d["clk_prop_xbar_ratio"]?["ratio"] ?? 0;
++                    var memDeltasArr = d["client_vf"]?["mem_deltas_khz"] as JArray;
++                    double mclkOffKhz = memDeltasArr is not null && memDeltasArr.Count > 0 ? (double?)memDeltasArr[memDeltasArr.Count - 1] ?? 0 : 0;
++                    double thermC = (double?)d["therm_target_c"] ?? 0;
++
++                    // T14 startup sync: seed the knob inputs from the LIVE values once,
++                    // so the GUI starts from the actual current state (not defaults).
++                    bool firstSync = !_knobsSyncedFromTelemetry;
++                    double syncXbarOff = 0, syncMclkOff = 0, syncRatio = 0, syncTherm = 0;
++                    uint syncPowerMw = 0;
++                    if (firstSync)
++                    {
++                        syncXbarOff = (double?)d["clkdom_xbar"]?["freq_khz"] ?? 0;
++                        var memDeltas = d["client_vf"]?["mem_deltas_khz"] as JArray;
++                        // MCLK_vf = the LAST mem_deltas element (tuner's own readback, cf. print_status).
++                        syncMclkOff = memDeltas is not null && memDeltas.Count > 0 ? (double?)memDeltas[memDeltas.Count - 1] ?? 0 : 0;
++                        syncRatio = (double?)d["clk_prop_xbar_ratio"]?["ratio"] ?? 0;
++                        syncTherm = (double?)d["therm_target_c"] ?? 0;
++                        syncPowerMw = SelectedGpu?.LatestGpuMetrics?.PowerLimitCurrentMilliW ?? 0;
++                    }
++
++                    await Dispatcher.UIThread.InvokeAsync(() =>
++                    {
++                        TelemGpcMhz = gpc;
++                        TelemXbarMhz = xbar;
++                        TelemSysMhz = sys;
++                        TelemDramMhz = dram;
++                        TelemNvvddMv = nvvdd;
++                        TelemNvvddCurrMv = nvvddCurr;
++                        TelemNvvddMaxMv = nvvddMax;
++                        TelemMsvddMv = msvdd;
++                        TelemMsvddCurrMv = msvddCurr;
++                        TelemMsvddMaxMv = msvddMax;
++                        TelemGddr6xC = gddr6x;
++                        TelemHotspotC = hotspot;
++                        TelemTgpW = tgp;
++                        TelemNvvddA = nvvddA;
++                        TelemMsvddA = msvddA;
++                        TelemXbarOffsetMhz = xbarOffKhz / 1000.0;
++                        TelemXbarRatio = xbarRatioVal;
++                        TelemMclkOffsetMhz = mclkOffKhz / 1000.0;
++                        TelemThermTargetC = thermC;
++                        TelemAvailable = true;
++
++                        if (firstSync)
++                        {
++                            _knobsSyncedFromTelemetry = true;
++                            if (syncXbarOff > 0) TunerXbarOffsetMhz = (int)(syncXbarOff / 1000.0);
++                            if (syncMclkOff > 0) TunerMclkOffsetMhz = (int)(syncMclkOff / 1000.0);
++                            if (syncRatio > 0) TunerXbarRatio = Math.Clamp(syncRatio, 0.95, 1.05);
++                            if (syncTherm > 0) TunerThermTargetC = syncTherm;
++                            if (nvvdd > 700) TunerNvvddTargetMv = nvvdd;
++                            if (msvdd > 700) TunerMsvddTargetMv = msvdd;
++                            if (syncPowerMw > 0 && !_powerLimitSynced)
++                            {
++                                _powerLimitSynced = true;
++                                TunerCurrentPowerLimitMw = syncPowerMw;
++                            }
++                        }
++                    });
++                }
++                catch
++                {
++                    await Dispatcher.UIThread.InvokeAsync(() => TelemAvailable = false);
++                }
++            }
++        }, ct);
+     }
+ 
+ 
+diff --git a/SLimit.Gui/Views/FanCurveEditorWindow.axaml b/SLimit.Gui/Views/FanCurveEditorWindow.axaml
+index ea085d1..07fc530 100644
+--- a/SLimit.Gui/Views/FanCurveEditorWindow.axaml
++++ b/SLimit.Gui/Views/FanCurveEditorWindow.axaml
+@@ -4,18 +4,17 @@
+         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+         xmlns:vm="using:SLimit.Gui.ViewModels"
+         xmlns:lang="clr-namespace:SLimit.Gui.Lang"
+-        mc:Ignorable="d" d:DesignWidth="400" d:DesignHeight="480"
+-        Width="400" Height="470"
++        mc:Ignorable="d" d:DesignWidth="520" d:DesignHeight="600"
++        Width="520" Height="600"
++        MinWidth="380" MinHeight="360"
+         x:Class="SLimit.Gui.Views.FanCurveEditorWindow"
+         x:DataType="vm:FanCurveEditorWindowViewModel"
+         Title="sLimit - Fan Curve Editor" 
+         Background="Transparent"
+         WindowStartupLocation="CenterScreen"
+         ExtendClientAreaToDecorationsHint="True"
+-        CanResize="False"
++        CanResize="True"
+         WindowDecorations="None"
+-        
+-        
+         >
+     
+     <Design.DataContext>
+@@ -24,70 +23,41 @@
+         <vm:FanCurveEditorWindowViewModel/>
+     </Design.DataContext>
+     
++    <!-- T17: dynamic layout — star rows so the DataGrid stretches to fill;
++         header/name/buttons pinned (Auto rows), points grid never clipped. -->
+     <Border CornerRadius="30" Background="{DynamicResource BackgroundBrushOpaque}" BorderBrush="{DynamicResource AccentBrush}" BorderThickness="3">
+-        <DockPanel Margin="10"
+-        >
+-                
+-            <Label Classes="h1" DockPanel.Dock="Top" HorizontalAlignment="Center"  VerticalAlignment="Top" Content="{x:Static lang:Resources.HeaderFanCurveEditor}"/>
++        <Grid Margin="10" RowDefinitions="Auto,Auto,*,Auto">
+                 
+-            
+-            <DockPanel DockPanel.Dock="Top"  >
++            <Label Grid.Row="0" Classes="h1" HorizontalAlignment="Center" VerticalAlignment="Top" Content="{x:Static lang:Resources.HeaderFanCurveEditor}"/>
+                 
++            <DockPanel Grid.Row="1">
+                 <Label DockPanel.Dock="Left" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextName}"/> 
+                 <TextBox Margin="2" CornerRadius="10" HorizontalAlignment="Stretch" Text="{Binding CurrentFanCurve.BaseFanCurve.Name}"></TextBox>
+-                
+             </DockPanel>
+             
+-            
+-            <Label DockPanel.Dock="Top" VerticalAlignment="Stretch" Content=" "/>
+-            <Border Classes="panelItem" DockPanel.Dock="Top"   Padding="10" CornerRadius="10" >
+-                
+-                <DockPanel >
+-                          
+-                    
+-                    <!-- <GridSplitter Grid.Column="1" Grid.Row="1" Background="Chartreuse" ResizeDirection="Rows"/> -->
+-                    
+-                    <DataGrid DockPanel.Dock="Top" x:Name="PointsDataGrid"   ItemsSource="{Binding CurrentFanCurve.BaseFanCurve.CurvePoints}" 
+-                              IsReadOnly="False" 
+-                              GridLinesVisibility="All"
+-                              CanUserReorderColumns="True"
+-                              CanUserResizeColumns="True"
+-                              CanUserSortColumns="False"
+-                              HorizontalAlignment="Stretch"
+-                              VerticalAlignment="Stretch"
+-                              BorderThickness="3" 
+-                              MaxHeight="280"
+-                              BorderBrush="{DynamicResource BorderBrush}"
+-                              
+-                              >
+-                              
+-                        <DataGrid.Columns>
+-                            <DataGridTextColumn Header="{x:Static lang:Resources.TextTemperatureWithUnit}"  Binding="{Binding Temperature}"/>
+-                            <DataGridTextColumn Header="{x:Static lang:Resources.TextFanSpeedWithUnit}" Binding="{Binding FanSpeed}" />
+-                        </DataGrid.Columns>
+-                        
+-                    </DataGrid>
+-                    
+-                    <!-- <DockPanel LastChildFill="False" DockPanel.Dock="Left"  Margin="3"> -->
+-                    <!--       -->
+-                    <!--     <Button VerticalAlignment="Top"  -->
+-                    <!--             Command="{Binding AddPointCommand}" Content="{x:Static lang:Resources.TextFanCurveAddPoint}" -->
+-                    <!--             DockPanel.Dock="Left"/> -->
+-                    <!--      -->
+-                    <!--     <Button Classes="danger"  VerticalAlignment="Top"  -->
+-                    <!--             Command="{Binding RemovePointCommand}" CommandParameter="{Binding #PointsDataGrid.SelectedItem}" -->
+-                    <!--             Content="{x:Static lang:Resources.TextFanCurveDeletePoint}" -->
+-                    <!--             DockPanel.Dock="Right"/> -->
+-                    <!-- </DockPanel> -->
+-                    
+-                </DockPanel>
+-            </Border>  
++            <Border Grid.Row="2" Classes="panelItem" Padding="10" CornerRadius="10">
++                <DataGrid x:Name="PointsDataGrid" ItemsSource="{Binding CurrentFanCurve.BaseFanCurve.CurvePoints}" 
++                          IsReadOnly="False" 
++                          GridLinesVisibility="All"
++                          CanUserReorderColumns="True"
++                          CanUserResizeColumns="True"
++                          CanUserSortColumns="False"
++                          HorizontalAlignment="Stretch"
++                          VerticalAlignment="Stretch"
++                          BorderThickness="3" 
++                          BorderBrush="{DynamicResource BorderBrush}">
++                    <DataGrid.Columns>
++                        <DataGridTextColumn Header="{x:Static lang:Resources.TextTemperatureWithUnit}" Binding="{Binding Temperature}"/>
++                        <DataGridTextColumn Header="{x:Static lang:Resources.TextFanSpeedWithUnit}" Binding="{Binding FanSpeed}"/>
++                    </DataGrid.Columns>
++                </DataGrid>
++            </Border>
+ 
+-            <DockPanel DockPanel.Dock="Bottom">
+-                <Button  VerticalAlignment="Bottom" DockPanel.Dock="Right" Command="{Binding SaveButtonClicked}" Content="{x:Static lang:Resources.ButtonSave}" />
+-                <Button   VerticalAlignment="Bottom" DockPanel.Dock="Left" Command="{Binding CancelCommand}" Content="{x:Static lang:Resources.ButtonCancel}"/>
++            <DockPanel Grid.Row="3">
++                <Button VerticalAlignment="Bottom" DockPanel.Dock="Right" Command="{Binding SaveButtonClicked}" Content="{x:Static lang:Resources.ButtonSave}"/>
++                <Button VerticalAlignment="Bottom" DockPanel.Dock="Left" Command="{Binding CancelCommand}" Content="{x:Static lang:Resources.ButtonCancel}"/>
+             </DockPanel>
+             
+-            </DockPanel>
+-        </Border>
+-</Window>
++        </Grid>
++    </Border>
++</Window>
+\ No newline at end of file
+diff --git a/SLimit.Gui/Views/MainWindow.axaml b/SLimit.Gui/Views/MainWindow.axaml
+index e63a6ca..d2d79b3 100644
+--- a/SLimit.Gui/Views/MainWindow.axaml
++++ b/SLimit.Gui/Views/MainWindow.axaml
+@@ -4,971 +4,500 @@
+         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+         xmlns:models="clr-namespace:SLimit.Gui.Models"
+-        mc:Ignorable="d" d:DesignWidth="1514" d:DesignHeight="825"
+-        Width="1255" Height="660"
+-        MinHeight="480" MinWidth="400"
+-        xmlns:lvc="using:LiveChartsCore.SkiaSharpView.Avalonia"
+-        xmlns:liveChartsCore="clr-namespace:LiveChartsCore;assembly=LiveChartsCore"
+-        xmlns:skiaSharpView="clr-namespace:LiveChartsCore.SkiaSharpView;assembly=LiveChartsCore.SkiaSharpView"
++        mc:Ignorable="d" d:DesignWidth="1255" d:DesignHeight="760"
++        Width="1255" Height="760"
++        MinHeight="480" MinWidth="640"
+         xmlns:lang="clr-namespace:SLimit.Gui.Lang"
+-        xmlns:controls="clr-namespace:SLimit.Gui.Controls"
+-        xmlns:sk="clr-namespace:SkiaSharp;assembly=SkiaSharp"
+         xmlns:converters="clr-namespace:SLimit.Gui.Converters"
+-        xmlns:controls1="https://github.com/DmitryNizhebovsky/Avalonia.RangeSlider"
+         x:Class="SLimit.Gui.Views.MainWindow"
+         x:DataType="vm:MainWindowViewModel"
+         Icon="/Assets/slimit-small-512.ico"
+         Title="sLimit"
+         Name="MainOcWindow"
+         Closed="Window_OnClosed"
+-        TransparencyLevelHint="AcrylicBlur, Blur, Transparent"
+-        Background="Transparent"
+-        >
+-        
++        Background="#0f0f17">
++
+     <Design.DataContext>
+-        <!-- This only sets the DataContext for the previewer in an IDE,    
+-             to set the actual DataContext for runtime, set the DataContext property in code (look at App.axaml.cs) -->
+         <vm:MainWindowViewModel/>
+     </Design.DataContext>
+ 
++    <!-- ===================== Palette (opaque, Afterburner-like) ===================== -->
++    <Window.Styles>
++        <Style Selector="Border.card">
++            <Setter Property="Background" Value="#161622"/>
++            <Setter Property="BorderBrush" Value="#2b2b44"/>
++            <Setter Property="BorderThickness" Value="1"/>
++            <Setter Property="CornerRadius" Value="12"/>
++            <Setter Property="Padding" Value="14"/>
++            <Setter Property="Margin" Value="0,0,0,12"/>
++        </Style>
++        <Style Selector="Border.panel">
++            <Setter Property="Background" Value="#1a1a28"/>
++            <Setter Property="BorderBrush" Value="#2b2b44"/>
++            <Setter Property="BorderThickness" Value="1"/>
++            <Setter Property="CornerRadius" Value="10"/>
++            <Setter Property="Padding" Value="12"/>
++            <Setter Property="Margin" Value="0,0,10,10"/>
++        </Style>
++        <Style Selector="TextBlock.cardTitle">
++            <Setter Property="FontSize" Value="15"/>
++            <Setter Property="FontWeight" Value="Bold"/>
++            <Setter Property="Foreground" Value="#7aa2f7"/>
++            <Setter Property="Margin" Value="0,0,0,10"/>
++        </Style>
++        <Style Selector="TextBlock.cardSub">
++            <Setter Property="FontSize" Value="12"/>
++            <Setter Property="Foreground" Value="#9aa5ce"/>
++            <Setter Property="Margin" Value="0,0,0,8"/>
++        </Style>
++        <Style Selector="TextBlock.metricLabel">
++            <Setter Property="Foreground" Value="#9aa5ce"/>
++            <Setter Property="VerticalAlignment" Value="Center"/>
++        </Style>
++        <Style Selector="TextBlock.metricValue">
++            <Setter Property="Foreground" Value="#c0caf5"/>
++            <Setter Property="FontWeight" Value="Bold"/>
++            <Setter Property="VerticalAlignment" Value="Center"/>
++        </Style>
++        <Style Selector="TextBlock.sectionHead">
++            <Setter Property="FontSize" Value="20"/>
++            <Setter Property="FontWeight" Value="Bold"/>
++            <Setter Property="Foreground" Value="#c0caf5"/>
++            <Setter Property="VerticalAlignment" Value="Center"/>
++        </Style>
++        <Style Selector="Button.accent">
++            <Setter Property="Background" Value="#7aa2f7"/>
++            <Setter Property="Foreground" Value="#161622"/>
++            <Setter Property="FontWeight" Value="Bold"/>
++            <Setter Property="CornerRadius" Value="8"/>
++            <Setter Property="Padding" Value="14,8"/>
++            <Setter Property="BorderThickness" Value="0"/>
++        </Style>
++        <Style Selector="Button.ghost">
++            <Setter Property="Background" Value="#23233a"/>
++            <Setter Property="Foreground" Value="#c0caf5"/>
++            <Setter Property="CornerRadius" Value="8"/>
++            <Setter Property="Padding" Value="12,7"/>
++            <Setter Property="BorderThickness" Value="1"/>
++            <Setter Property="BorderBrush" Value="#3b3b5c"/>
++        </Style>
++
++        <!-- Tab strip: opaque, compact, Afterburner-like sectioned nav -->
++        <Style Selector="TabControl">
++            <Setter Property="Background" Value="Transparent"/>
++            <Setter Property="Padding" Value="0"/>
++        </Style>
++        <Style Selector="TabControl > TabItem">
++            <Setter Property="Padding" Value="18,9"/>
++            <Setter Property="Margin" Value="0,0,3,0"/>
++            <Setter Property="FontSize" Value="13"/>
++            <Setter Property="FontWeight" Value="SemiBold"/>
++            <Setter Property="Foreground" Value="#8b95b7"/>
++            <Setter Property="BorderThickness" Value="1,1,1,0"/>
++            <Setter Property="CornerRadius" Value="8,8,0,0"/>
++        </Style>
++        <Style Selector="TabControl > TabItem /template/ ContentPresenter">
++            <Setter Property="Background" Value="#14141f"/>
++            <Setter Property="BorderBrush" Value="#2b2b44"/>
++            <Setter Property="BorderThickness" Value="1,1,1,0"/>
++            <Setter Property="CornerRadius" Value="8,8,0,0"/>
++            <Setter Property="Padding" Value="18,9"/>
++        </Style>
++        <Style Selector="TabControl > TabItem:pointerover /template/ ContentPresenter">
++            <Setter Property="Background" Value="#1c1c2c"/>
++        </Style>
++        <Style Selector="TabControl > TabItem:selected /template/ ContentPresenter">
++            <Setter Property="Background" Value="#20203a"/>
++            <Setter Property="BorderBrush" Value="#7aa2f7"/>
++            <Setter Property="Foreground" Value="#7aa2f7"/>
++        </Style>
++    </Window.Styles>
++
++    <Grid x:Name="MainGrid" RowDefinitions="Auto,*">
++
++        <!-- ===================== Header bar ===================== -->
++        <Border Grid.Row="0" Background="#12121c" BorderBrush="#2b2b44" BorderThickness="0,0,0,1" Padding="18,12">
++            <DockPanel LastChildFill="False">
++                <TextBlock DockPanel.Dock="Left" Classes="sectionHead" Text="sLimit"/>
++                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
++                    <ComboBox SelectedItem="{Binding SelectedOcProfile}" ItemsSource="{Binding OcProfilesList}"
++                              VerticalAlignment="Center" MinWidth="150" PlaceholderText="OC-Profil">
++                        <ComboBox.ItemTemplate>
++                            <DataTemplate>
++                                <TextBlock Text="{Binding Name}"/>
++                            </DataTemplate>
++                        </ComboBox.ItemTemplate>
++                    </ComboBox>
++                    <ToggleSwitch IsChecked="{Binding IsExpertMode}" OffContent="Experten-Modus" OnContent="Experten-Modus AN"
++                                  VerticalAlignment="Center" FontSize="12"/>
++                    <ComboBox SelectedItem="{Binding SelectedGpu}" ItemsSource="{Binding AvailableGpus}"
++                              VerticalAlignment="Center" MinWidth="180">
++                        <ComboBox.ItemTemplate>
++                            <DataTemplate>
++                                <TextBlock Text="{Binding DisplayName}" FontWeight="Bold" Foreground="{Binding VendorColor}"/>
++                            </DataTemplate>
++                        </ComboBox.ItemTemplate>
++                    </ComboBox>
++                    <Button Classes="ghost" Command="{Binding OpenSettingsWindowCommand}" Content="Einstellungen"/>
++                </StackPanel>
++            </DockPanel>
++        </Border>
+ 
+-    
+-    
++        <!-- ===================== Submenu navigation (Tabs, dynamisch/responsive) ===================== -->
++        <TabControl Grid.Row="1" SelectedIndex="{Binding SelectedMainTab, Mode=TwoWay}" Margin="12,8,12,12">
+ 
+-    <Grid x:Name="MainGrid"
+-              ColumnDefinitions="*,20*,*"
+-              RowDefinitions="3*,14*,12*,*"
+-              x:DataType="vm:MainWindowViewModel"
+-              Background="{DynamicResource BackgroundBrush}"
+-              
+-              
+-              
+-        >
+-            
+-       
+-    
+-        
+-        
+-            
+-        
+-            
+-            <!--MAIN-->
+-            <Border  Grid.Column="1" Grid.Row="1" BorderThickness="2">
+-                
+-                    <!--lasciare qualcosa tipo *.20*,* di colonne e fare una singola responsivecarouselgrid-->
+-                
+-                <Grid  RowDefinitions="1*,2*,2*,2*,2*,2*,2*" Name="TopGrid"
+-                  
+-                  >
+-                
+-                    <Grid.ColumnDefinitions>
+-                        <ColumnDefinition Width="{Binding #TopGrid.Bounds.Width, Converter={StaticResource LiveStatsGridResponsiveColumnConverter}}"></ColumnDefinition>
+-                        <!--   <ColumnDefinition Width="{Binding #LiveStatsGrid.Bounds.Width,  -->
+-                        <!-- Converter={StaticResource LiveStatsGridResponsiveColumnConverter}}"></ColumnDefinition> -->
+-                        <ColumnDefinition Width="*"></ColumnDefinition>
+-                        <ColumnDefinition Width="6*"></ColumnDefinition>
+-                    </Grid.ColumnDefinitions>
+-                    
+-                    <!--live stats-->
+-                    <Border Grid.Column="0" Grid.RowSpan="5"
+-                            Grid.Row="1"  BorderThickness="2" Padding="8" CornerRadius="10" Background="{DynamicResource SectionBackgroundBrushDark}"
+-                            >
+-                        
+-                        
+-                        <Grid Classes="liveStatsPanel" RowDefinitions="*,*,*,*,*,*,*,*" HorizontalAlignment="Stretch">
+-                            <Grid.ColumnDefinitions>
+-                                <ColumnDefinition Width="Auto"></ColumnDefinition>
+-                              <!--   <ColumnDefinition Width="{Binding #LiveStatsGrid.Bounds.Width,  -->
+-                              <!-- Converter={StaticResource LiveStatsGridResponsiveColumnConverter}}"></ColumnDefinition> -->
+-                                <ColumnDefinition Width="*"></ColumnDefinition>
+-                                <ColumnDefinition Width="Auto"></ColumnDefinition>
+-                                <ColumnDefinition Width="Auto"></ColumnDefinition>
+-                            </Grid.ColumnDefinitions>
+-                    
+-                            <!--GPU CLOCK-->
+-                            <Border Grid.Column="0" Grid.Row="0">
+-                                <Label   FontSize="12" HorizontalAlignment="Right"> CORE CLCK </Label>
+-                            </Border>
+-                                    
+-                            <Border  Grid.Column="1" Grid.Row="0"  HorizontalAlignment="Stretch" >
+-                                <ProgressBar Minimum="0" Maximum="3000" MinWidth="0" Value="{Binding SelectedGpu.LatestGpuMetrics.GpuClockCurrent, FallbackValue=0}"  VerticalAlignment="Stretch" />
+-                            </Border>
+-                            <Border  Grid.Column="2" Grid.Row="0" >
+-                                <Label   HorizontalAlignment="Right"  Content="{Binding SelectedGpu.LatestGpuMetrics.GpuClockCurrent, FallbackValue=0000}" /> 
+-                            </Border>
+-                            
+-                            <Border Grid.Column="3" Grid.Row="0">
+-                                
+-                                <Label VerticalAlignment="Center"  HorizontalAlignment="Right"> MHz </Label>
+-                            </Border>
+-                            
+-                            <!--MEM CLOCK-->
+-                            <Border Grid.Column="0" Grid.Row="1">
+-                                <Label  FontSize="12" HorizontalAlignment="Right"> MEM CLCK </Label>
+-                            </Border>
+-                                
+-                            <Border Grid.Column="1" Grid.Row="1" >
+-                                <ProgressBar Minimum="0" Maximum="10000" Value="{Binding SelectedGpu.LatestGpuMetrics.MemClockCurrent, FallbackValue=0}"  VerticalAlignment="Stretch" />
+-                            </Border>
+-                            
+-                            <Border Grid.Column="2" Grid.Row="1" >
+-                                <Label  VerticalAlignment="Center" HorizontalAlignment="Right" Content="{Binding SelectedGpu.LatestGpuMetrics.MemClockCurrent, FallbackValue=0000}"/>
+-                            </Border>
+-                            
+-                            <Border Grid.Column="3" Grid.Row="1">
+-                                
+-                                <Label  VerticalAlignment="Center"> MHz </Label>
+-                            </Border>
+-                            
+-                            <!--MEM USE-->
+-                            <Border Grid.Column="0" Grid.Row="2">
+-                                <Label  VerticalAlignment="Center" FontSize="12" HorizontalAlignment="Right"> MEM USE </Label>
+-                            </Border>
+-                            <Border Grid.Column="1" Grid.Row="2"  >
+-                                <ProgressBar  VerticalAlignment="Stretch" Value="{Binding SelectedGpu.LatestGpuMetrics.MemoryUsedB, FallbackValue=0}" Minimum="0" Maximum="{Binding SelectedGpu.LatestGpuMetrics.MemoryTotalB,FallbackValue=1000000}"/>
+-                            
+-                            </Border>
+-                            <Border Grid.Column="2" Grid.Row="2" >
+-                            
+-                                <Label  VerticalAlignment="Center" HorizontalAlignment="Right" 
+-                                        Content="{Binding SelectedGpu.LatestGpuMetrics.MemoryUsedB,Converter={StaticResource BytesConverter},ConverterParameter=MB, StringFormat=\{0:0\}, FallbackValue=00000}"/>
+-                            </Border>
+-                            
+-                            <Border Grid.Column="3" Grid.Row="2">
+-                                
+-                                <Label  VerticalAlignment="Center"> MB </Label>
+-                            </Border>
+-                            <!-- <Label Grid.Column="3" Grid.Row="2" VerticalAlignment="Center" HorizontalAlignment="Right">/ </Label> -->
+-                            <!-- <Label Grid.Column="4" Grid.Row="2" VerticalAlignment="Center" HorizontalAlignment="Left" Content="{Binding SelectedGpu.MemoryTotalMB, FallbackValue=00000}"/> -->
+-                            
+-                            
+-                            <!--POWER USAGE-->
+-                            <Border Grid.Column="0" Grid.Row="3">
+-                                <Label  VerticalAlignment="Center" FontSize="12" HorizontalAlignment="Right"> POWER </Label>
+-                            </Border>
+-                            <Border Grid.Column="1" Grid.Row="3"  >
+-                                <ProgressBar  VerticalAlignment="Stretch"  Minimum="0" 
+-                                              Value="{Binding SelectedGpu.LatestGpuMetrics.GpuPowerUsageMilliW , FallbackValue=0}" Maximum="{Binding SelectedGpu.LatestGpuMetrics.PowerLimitCurrentMilliW,FallbackValue=1000}"/>
+-                            </Border>
+-                            
+-                            <Border Grid.Column="2" Grid.Row="3" >
+-                                <Label  VerticalAlignment="Center" HorizontalAlignment="Right" 
+-                                        Content="{Binding SelectedGpu.LatestGpuMetrics.GpuPowerUsageMilliW, Converter={StaticResource WattsConverter},StringFormat=\{0:0.00\}, FallbackValue=0000}"/>
+-                            </Border>
+-                            
+-                            
+-                            <Border Grid.Column="3" Grid.Row="3">
+-                                <Label  VerticalAlignment="Center"> W </Label>
+-                            </Border>
+-                            <!-- <Label Grid.Column="3" Grid.Row="3" VerticalAlignment="Center" HorizontalAlignment="Right">/ </Label> -->
+-                            <!-- <Label Grid.Column="4" Grid.Row="3" VerticalAlignment="Center" HorizontalAlignment="Left" Content="{Binding SelectedGpu.PowerLimitCurrentW, FallbackValue=00000}"/> -->
+-                            
+-                            <!--CORE TEMP-->
+-                            <Border Grid.Column="0" Grid.Row="4">
+-                                <Label  VerticalAlignment="Center" FontSize="12" HorizontalAlignment="Right"> CORE TEMP </Label>
+-                            </Border>
+-                            <Border Grid.Column="1" Grid.Row="4"  >
+-                                <ProgressBar  VerticalAlignment="Stretch" Minimum="0" 
+-                                              Maximum="100" 
+-                                              Value="{Binding SelectedGpu.LatestGpuMetrics.GpuTemperature,FallbackValue=0}"/>
+-                            </Border>
+-                            <Border Grid.Column="2" Grid.Row="4" >
+-                                <Label  VerticalAlignment="Center" HorizontalAlignment="Right" Content="{Binding SelectedGpu.LatestGpuMetrics.GpuTemperature, FallbackValue=0000}" />
+-                            </Border>
+-                            <Border Grid.Column="3" Grid.Row="4">
+-                                <Label  VerticalAlignment="Center"> °C </Label>
+-                            </Border>
+-                            
+-                            <!--CORE HOTSPOT-->
+-                            <Border Grid.Column="0" Grid.Row="5">
+-                                <Label  VerticalAlignment="Center" FontSize="12" HorizontalAlignment="Right"> HOTSPOT </Label>
+-                            </Border>
+-                            <Border Grid.Column="1" Grid.Row="5"  >
+-                                <ProgressBar  VerticalAlignment="Stretch" Minimum="0" 
+-                                              Maximum="100" 
+-                                              Value="{Binding SelectedGpu.LatestGpuMetrics.GpuTemperatureHotspot,FallbackValue=0}"/>
+-                            </Border>
+-                            <Border Grid.Column="2" Grid.Row="5" >
+-                                <Label  VerticalAlignment="Center" HorizontalAlignment="Right" Content="{Binding SelectedGpu.LatestGpuMetrics.GpuTemperatureHotspot, FallbackValue=0000}" />
+-                            </Border>
+-                            <Border Grid.Column="3" Grid.Row="5">
+-                                <Label  VerticalAlignment="Center"> °C </Label>
+-                            </Border>
+-                            
+-                            <!--GPU USAGE-->
+-                            <Border Grid.Column="0" Grid.Row="6">
+-                                <Label  VerticalAlignment="Center" FontSize="12" HorizontalAlignment="Right"> GPU USAGE </Label>
+-                            </Border>
+-                            <Border Grid.Column="1" Grid.Row="6" >
+-                                <ProgressBar  Minimum="0" Maximum="100" Value="{Binding SelectedGpu.LatestGpuMetrics.UtilizationCore,FallbackValue=0}" VerticalAlignment="Stretch"/>
+-                            </Border>
+-                            <Border Grid.Column="2" Grid.Row="6" >
+-                                <Label  VerticalAlignment="Center" HorizontalAlignment="Right" Content="{Binding SelectedGpu.LatestGpuMetrics.UtilizationCore, FallbackValue=000}" />
+-                            </Border>
+-                            
+-                            <Border Grid.Column="3" Grid.Row="6">
+-                                <Label  VerticalAlignment="Center"> % </Label>
+-                            </Border>
+-                            
+-                            <!--mem ctl USAGE-->
+-                            <Border Grid.Column="0" Grid.Row="7">
+-                                <Label  VerticalAlignment="Center" FontSize="12" HorizontalAlignment="Right"> MEM CTL </Label>
+-                            </Border>
+-                            <Border Grid.Column="1" Grid.Row="7" >
+-                                <ProgressBar  Minimum="0" Maximum="100" Value="{Binding SelectedGpu.LatestGpuMetrics.UtilizationMemCtl,FallbackValue=0}" VerticalAlignment="Stretch"/>
+-                            </Border>
+-                            <Border Grid.Column="2" Grid.Row="7" >
+-                                <Label  VerticalAlignment="Center" HorizontalAlignment="Right" Content="{Binding SelectedGpu.LatestGpuMetrics.UtilizationMemCtl, FallbackValue=000}" />
+-                            </Border>
+-                            <Border Grid.Column="3" Grid.Row="7">
+-                                <Label  VerticalAlignment="Center"> % </Label>
+-                            </Border>
+-                    
+-                        </Grid>
+-                        
+-                    </Border>
+-                
+-                    <!--PROFILES-->
+-                    <Border Grid.Column="2" Grid.RowSpan="3" Grid.Row="1"
+-                            BorderBrush="Transparent"
+-                            Background="{DynamicResource SectionBackgroundBrushLight}"
+-                            BorderThickness="0"
+-                            CornerRadius="20"
+-                            DockPanel.Dock="Top"
+-                    >
+-                    
+-                            <!--PROFILES MAIN UNIFORMGRID-->
+-                        <UniformGrid Columns="1" >
+-                        
+-                            <UniformGrid.Styles>
+-                                <Style Selector="ComboBox /template/ Border">
+-                                    <!-- <Setter Property="Padding" Value="0,10,0,10"/> -->
+-                                    <Setter Property="Margin" Value="0,10,0,10"/>
+-                                </Style>
+-                                
+-                                <Style Selector="Border.panelItem">
+-                                    <!-- <Setter Property="Padding" Value="0,10,0,10"/> -->
+-                                    <Setter Property="Margin" Value="10,0,10,0"/>
+-                                </Style>
+-                                
+-                                <Style Selector="Button">
+-                                    <Setter Property="Padding" Value="8,2,8,2"/>
+-                                    <!-- <Setter Property="Margin" Value="10,0,10,0"/> -->
+-                                </Style>
+-                            </UniformGrid.Styles>
+-                            
+-                            <Label DockPanel.Dock="Top" Classes="h1" VerticalAlignment="Stretch" HorizontalAlignment="Center" Content="{x:Static lang:Resources.ProfilesSection}"/>
+-                            
+-                            <Border DockPanel.Dock="Top"  VerticalAlignment="Top"  Classes="panelItem" >
+-                                <StackPanel  Orientation="Horizontal" Spacing="3">
+-                                    <CheckBox IsChecked="{Binding IsStartupProfileChecked}" Command="{Binding SaveStartupProfileCommand}" CommandParameter="{Binding #CurrentSelectedProfileCombobox.SelectedItem}" VerticalAlignment="Center" FontSize="12" HorizontalAlignment="Stretch" Content="{x:Static lang:Resources.CheckboxStartupProfile}">
+-                                        <ToolTip.Tip>
+-                                            <TextBlock Text="{x:Static lang:Resources.TooltipSaveStartupProfile}"/>
+-                                        </ToolTip.Tip>
+-                                    </CheckBox>
+-                                    <Label VerticalAlignment="Center" FontSize="12" HorizontalAlignment="Stretch" Content="{Binding SelectedStartupProfile.Name, FallbackValue={x:Static lang:Resources.TextDisabled}}"/>
+-                                    
++            <!-- ============ STATUS (Afterburner-style Monitoring — Default-Tab) ============ -->
++            <TabItem Header="Status">
++                <Grid ColumnDefinitions="*,*" Margin="0,6,0,0">
++                    <Grid Grid.Column="0" RowDefinitions="*,*,*" Margin="0,0,5,0">
++                        <Border Grid.Row="0" Classes="panel" VerticalAlignment="Stretch">
++                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                <StackPanel>
++                                    <TextBlock Classes="cardTitle" Text="Temperaturen"/>
++                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
++                                        <TextBlock Grid.Row="0" Classes="metricLabel" Text="Kern"/>
++                                        <TextBlock Grid.Row="0" Grid.Column="1" Classes="metricValue" Text="{Binding SelectedGpu.LatestGpuMetrics.GpuTemperature, StringFormat=\{0:0\} °C, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="1" Classes="metricLabel" Text="Hotspot"/>
++                                        <TextBlock Grid.Row="1" Grid.Column="1" Classes="metricValue" Foreground="#e0af68" Text="{Binding TelemHotspotC, StringFormat=\{0:0.0\} °C, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="2" Classes="metricLabel" Text="GDDR6X (Speicher)"/>
++                                        <TextBlock Grid.Row="2" Grid.Column="1" Classes="metricValue" Text="{Binding TelemGddr6xC, StringFormat=\{0:0.0\} °C, FallbackValue=—}"/>
++                                    </Grid>
+                                 </StackPanel>
+-                            </Border> 
+-                            
+-                            
+-                            
+-                            
+-                            <Border Classes="panelItem" Background="Transparent" DockPanel.Dock="Bottom">
+-                                <ComboBox DockPanel.Dock="Top" SelectedItem="{Binding SelectedOcProfile}"
+-                                          ItemsSource="{Binding OcProfilesList}" 
+-                                          x:Name="CurrentSelectedProfileCombobox"
+-                                          Margin="0"
+-                                          SelectedIndex="1"
+-                                          VerticalAlignment="Center" 
+-                                          HorizontalAlignment="Stretch" MinHeight="50"
+-                                >
+-                            
+-                                    <ComboBox.ItemTemplate>
+-                                        <DataTemplate>
+-                                            <Label Content="{Binding Name} " />
+-                                        </DataTemplate>
+-                                    </ComboBox.ItemTemplate>
+-                                    
+-                                </ComboBox>
+-                            </Border>
+-                            
+-                            
+-                            <Border Padding="10,0,10,0" DockPanel.Dock="Bottom" >
+-                                <DockPanel DockPanel.Dock="Top">
+-                                    <Button Grid.Row="4" Grid.Column="0" DockPanel.Dock="Left" Content="{x:Static lang:Resources.ButtonLoadToTuner}" Command="{Binding OnLoadProfileButtonClicked}" HorizontalAlignment="Left"/>
+-                                    <Button Grid.Row="4" Grid.Column="1" Classes="danger" DockPanel.Dock="Right" Content="{x:Static lang:Resources.ButtonDeleteProfile}" Command="{Binding DeleteOcProfile}"  HorizontalAlignment="Right"/>
+-                                </DockPanel>
+-                            </Border>
+-                            
+-                        </UniformGrid>
+-                    </Border>
+-                        
+-                    <!--OC STATUS-->
+-                    <Border Grid.Column="2" Grid.RowSpan="3" Grid.Row="4"
+-                            BorderBrush="Transparent"
+-                            Background="{DynamicResource SectionBackgroundBrushLight}"
+-                            BorderThickness="0"
+-                            CornerRadius="20"
+-                            Margin="0,5,0,5"
+-                            DockPanel.Dock="Top"
+-                    >
+-                    
+-                        <!--OC STATUS MAIN STACKPANEL-->
+-                        <UniformGrid Rows="4" Columns="1" >
+-                        
+-                            <UniformGrid.Styles>
+-                                <Style Selector="ComboBox /template/ Border">
+-                                    <!-- <Setter Property="Padding" Value="0,10,0,10"/> -->
+-                                    <Setter Property="Margin" Value="0,10,0,10"/>
+-                                </Style>
+-                                
+-                                <Style Selector="Border.panelItem">
+-                                    <Setter Property="Padding" Value="2,0,2,0"/>
+-                                    <Setter Property="Margin" Value="5,2,5,0"/>
+-                                </Style>
+-                            </UniformGrid.Styles>
+-                            
+-                            <Label DockPanel.Dock="Top" Classes="h1" VerticalAlignment="Stretch" HorizontalAlignment="Center" Content="{x:Static lang:Resources.AppliedOcsSectionTitle}"/>
+-                            
+-                            
+-                            <Border DockPanel.Dock="Top"  VerticalAlignment="Top"  Classes="panelItem" >
+-                                <StackPanel HorizontalAlignment="Stretch" DockPanel.Dock="Bottom" Orientation="Horizontal">
+-                                    <Label  VerticalAlignment="Center" Content="{x:Static lang:Resources.TunerCoreOffset}"/>
+-                                    <Label IsVisible="{Binding IsTunerCoreOffset}" VerticalAlignment="Center" Content="+"/>
+-                                    <Label IsVisible="{Binding IsTunerCoreRange}" VerticalAlignment="Center" Foreground="LightGreen" FontWeight="Bold" Content="{Binding SelectedGpu.LatestGpuMetrics.AppliedCoreMinClockMhz, FallbackValue=0}"/>
+-                                    <Label IsVisible="{Binding IsTunerCoreRange}" VerticalAlignment="Center" Content="-"/>
+-                                    <Label VerticalAlignment="Center" Foreground="LightGreen" FontWeight="Bold" 
+-                                           Content="{Binding SelectedGpu.LatestGpuMetrics.AppliedCoreOverclockMhz, FallbackValue=0}"/> 
+-                                    
+-                                                        
++                            </ScrollViewer>
++                        </Border>
++                        <Border Grid.Row="1" Classes="panel" VerticalAlignment="Stretch">
++                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                <StackPanel>
++                                    <TextBlock Classes="cardTitle" Text="Leistung"/>
++                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
++                                        <TextBlock Grid.Row="0" Classes="metricLabel" Text="GPU-Leistung (TGP)"/>
++                                        <TextBlock Grid.Row="0" Grid.Column="1" Classes="metricValue" Text="{Binding TelemTgpW, StringFormat=\{0:0.0\} W, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="1" Classes="metricLabel" Text="Power-Limit"/>
++                                        <TextBlock Grid.Row="1" Grid.Column="1" Classes="metricValue" Text="{Binding TelemPowerLimitW, StringFormat=\{0:0\} W, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="2" Classes="metricLabel" Text="Lüfter"/>
++                                        <TextBlock Grid.Row="2" Grid.Column="1" Classes="metricValue" Text="{Binding TelemFanPct, StringFormat=\{0:0\} %, FallbackValue=—}"/>
++                                    </Grid>
+                                 </StackPanel>
+-                            </Border> 
+-                            
+-                            <Border DockPanel.Dock="Top"  VerticalAlignment="Top"  Classes="panelItem" >
+-                                <StackPanel HorizontalAlignment="Stretch" DockPanel.Dock="Bottom" Orientation="Horizontal">
+-                                    <Label  VerticalAlignment="Center" Content="{x:Static lang:Resources.TunerMemoryOffset}"/>
+-                                    <Label IsVisible="{Binding IsTunerCoreOffset}" VerticalAlignment="Center" Content="+"/>
+-                                    <Label IsVisible="{Binding IsTunerCoreRange}" VerticalAlignment="Center" Foreground="LightGreen" FontWeight="Bold" Content="{Binding SelectedGpu.LatestGpuMetrics.AppliedMemoryMinClockMhz, FallbackValue=0}"/>
+-                                    <Label IsVisible="{Binding IsTunerCoreRange}" VerticalAlignment="Center" Content="-"/>
+-                                                
+-                                    <Label VerticalAlignment="Center" Foreground="LightGreen" FontWeight="Bold" 
+-                                           Content="{Binding SelectedGpu.LatestGpuMetrics.AppliedMemoryOverclockMhz, FallbackValue=0}"/> 
+-                                                        
++                            </ScrollViewer>
++                        </Border>
++                        <Border Grid.Row="2" Classes="panel" VerticalAlignment="Stretch">
++                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                <StackPanel>
++                                    <TextBlock Classes="cardTitle" Text="Auslastung &amp; Speicher"/>
++                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" RowSpacing="6">
++                                        <TextBlock Grid.Row="0" Classes="metricLabel" Text="Kernel-Auslastung"/>
++                                        <TextBlock Grid.Row="0" Grid.Column="1" Classes="metricValue" Text="{Binding SelectedGpu.LatestGpuMetrics.UtilizationCore, StringFormat=\{0:0\} %, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="1" Classes="metricLabel" Text="Speicher-Auslastung"/>
++                                        <TextBlock Grid.Row="1" Grid.Column="1" Classes="metricValue" Text="{Binding SelectedGpu.LatestGpuMetrics.UtilizationMemCtl, StringFormat=\{0:0\} %, FallbackValue=—}"/>
++                                    </Grid>
++                                    <ProgressBar Minimum="0" Maximum="{Binding SelectedGpu.LatestGpuMetrics.MemoryTotalB, FallbackValue=1}"
++                                                 Value="{Binding SelectedGpu.LatestGpuMetrics.MemoryUsedB, FallbackValue=0}"
++                                                 Height="8" Margin="0,8,0,4"/>
++                                    <TextBlock Classes="cardSub" Text="{Binding SelectedGpu.LatestGpuMetrics.MemoryUsedB, Converter={StaticResource BytesConverter}, ConverterParameter=MB, StringFormat=\{0:0\} MB belegt, FallbackValue=—}"/>
++                                </StackPanel>
++                            </ScrollViewer>
++                        </Border>
++                    </Grid>
++                    <Grid Grid.Column="1" RowDefinitions="*,*,*">
++                        <Border Grid.Row="0" Classes="panel" VerticalAlignment="Stretch">
++                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                <StackPanel>
++                                    <TextBlock Classes="cardTitle" Text="Takt"/>
++                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="6">
++                                        <TextBlock Grid.Row="0" Classes="metricLabel" Text="GPC"/>
++                                        <TextBlock Grid.Row="0" Grid.Column="1" Classes="metricValue" Text="{Binding TelemGpcMhz, StringFormat=\{0:0\} MHz, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="1" Classes="metricLabel" Text="XBAR"/>
++                                        <TextBlock Grid.Row="1" Grid.Column="1" Classes="metricValue" Text="{Binding TelemXbarMhz, StringFormat=\{0:0\} MHz, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="2" Classes="metricLabel" Text="SYS"/>
++                                        <TextBlock Grid.Row="2" Grid.Column="1" Classes="metricValue" Text="{Binding TelemSysMhz, StringFormat=\{0:0\} MHz, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="3" Classes="metricLabel" Text="DRAM (Speicher)"/>
++                                        <TextBlock Grid.Row="3" Grid.Column="1" Classes="metricValue" Text="{Binding TelemDramMhz, StringFormat=\{0:0\} MHz, FallbackValue=—}"/>
++                                    </Grid>
+                                 </StackPanel>
+-                            </Border> 
+-                            
+-                            <Border DockPanel.Dock="Top"  VerticalAlignment="Top"  Classes="panelItem" >
+-                                <StackPanel HorizontalAlignment="Stretch" DockPanel.Dock="Bottom" Orientation="Horizontal">
+-                                    <Label  VerticalAlignment="Center" Content="V Offset:"/>
+-                                    <Label  VerticalAlignment="Center" Foreground="LightGreen" FontWeight="Bold" 
+-                                            Content="{Binding SelectedGpu.LatestGpuMetrics.AppliedCoreVoltageOffsetMv, FallbackValue=0}"/>
+-                                                        
++                            </ScrollViewer>
++                        </Border>
++                        <Border Grid.Row="1" Classes="panel" VerticalAlignment="Stretch">
++                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                <StackPanel>
++                                    <TextBlock Classes="cardTitle" Text="Spannungen"/>
++                                    <TextBlock Classes="cardSub" Text="Rail aktuell (gemessen) vs. Ziel (Setter)."/>
++                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="6">
++                                        <TextBlock Grid.Row="0" Classes="metricLabel" Text="NVVDD (Rail aktuell)"/>
++                                        <TextBlock Grid.Row="0" Grid.Column="1" Classes="metricValue" Text="{Binding TelemNvvddCurrMv, StringFormat=\{0:0.0\} mV, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="1" Classes="metricLabel" Text="NVVDD (Ziel)"/>
++                                        <TextBlock Grid.Row="1" Grid.Column="1" Classes="metricValue" Text="{Binding TelemNvvddMv, StringFormat=\{0:0.0\} mV, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="2" Classes="metricLabel" Text="MSVDD (Rail aktuell)"/>
++                                        <TextBlock Grid.Row="2" Grid.Column="1" Classes="metricValue" Text="{Binding TelemMsvddCurrMv, StringFormat=\{0:0.0\} mV, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="3" Classes="metricLabel" Text="MSVDD (Ziel)"/>
++                                        <TextBlock Grid.Row="3" Grid.Column="1" Classes="metricValue" Text="{Binding TelemMsvddMv, StringFormat=\{0:0.0\} mV, FallbackValue=—}"/>
++                                    </Grid>
+                                 </StackPanel>
+-                            </Border> 
+-                            
+-                            
+-                            
+-                        </UniformGrid>
+-                    </Border>
+-                    
+-                   
+-                    
+-                    <!--gpu select-->
+-                    <Border   Grid.Column="0" Grid.Row="6" 
+-                              Classes="panelItem" HorizontalAlignment="Left" VerticalAlignment="Top"
+-                    >
+-                        <Border.Styles>
+-                            <ContainerQuery Name="GpuSelectContainer" Query="max-width:320">
+-                                <Style Selector="Label.onlyWideMode">
+-                                    <Setter Property="IsVisible" Value="False"/>
+-                                </Style>
+-                            </ContainerQuery>
+-                                
+-                            <ContainerQuery Name="GpuSelectContainer" Query="min-width:320">
+-                                <Style Selector="Label.onlySemiWideMode">
+-                                    <Setter Property="IsVisible" Value="False"/>
+-                                </Style>
+-                            </ContainerQuery>
+-                        </Border.Styles>
+-                        
+-                        
+-                        <DockPanel Container.Name="GpuSelectContainer" Container.Sizing="Width">
+-                            
+-                            <Label Classes="onlyWideMode" DockPanel.Dock="Left" VerticalAlignment="Center" Content="{x:Static lang:Resources.SelectGpu}"/>
+-                            <Label Classes="onlySemiWideMode" DockPanel.Dock="Left" VerticalAlignment="Center" Content="{x:Static lang:Resources.SelectGpuShort}"/>
+-                            <ComboBox SelectedItem="{Binding SelectedGpu}"
+-                                      ItemsSource="{Binding AvailableGpus}" 
+-                                      SelectedIndex="1" VerticalAlignment="Center" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+-                                      DockPanel.Dock="Right"  CornerRadius="10"
+-                            >
+-                                <ComboBox.ItemTemplate>
+-                                    <DataTemplate>
+-                                        <Label Content="{Binding DisplayName}" FontWeight="Bold" Foreground="{Binding VendorColor}" />
+-                                    </DataTemplate>
+-                                </ComboBox.ItemTemplate>
+-                            </ComboBox>
+-                                        
+-                        
+-                        </DockPanel>
+-                    </Border>
+-                    
+-                    
+-                    <!-- ~1~kofi@1@ -->
+-                    <!-- <Border Grid.Row="6" Grid.Column="2" Grid.ColumnSpan="3"  HorizontalAlignment="Center" VerticalAlignment="Center"> -->
+-                    <!--     <StackPanel Orientation="Horizontal"> -->
+-                    <!-- -->
+-                    <!--         <Button   BorderBrush="White" BorderThickness="3" Background="{DynamicResource SmallSectionBackgroundBrushDark}" Margin="5" Command="{Binding OpenDefaultBrowserToUrlCommand}" CommandParameter="https://ko-fi.com/ssprea" > -->
+-                    <!--             <DockPanel> -->
+-                    <!--                 <Image Height="30" Width="30"   Source="avares://ssprea-nvidia-control/Assets/icons/coffee-icon5.png"/> -->
+-                    <!--                 <Label/> -->
+-                    <!--                 <Label VerticalAlignment="Center" Foreground="White" FontWeight="Bold"  >Buy me a coffee</Label> -->
+-                    <!--             </DockPanel> -->
+-                    <!-- -->
+-                    <!--         </Button> -->
+-                    <!--     </StackPanel> -->
+-                    <!-- -->
+-                    <!-- </Border> -->
+-                    
+-                </Grid> 
+-                
+-                
+-            </Border>
+-            
+-            
+-            <!--BOTTOM PANEL-->
+-            <Panel Grid.Column="1" Grid.Row="2" >
+-                 
+-                <Panel.Styles>
+-                    <ContainerQuery Name="InfosContainer" Query="max-width:320">
+-                        <Style Selector="Label.onlyWideMode">
+-                            <Setter Property="IsVisible" Value="False"/>
+-                        </Style>
+-                    </ContainerQuery>
+-                                
+-                    <ContainerQuery Name="InfosContainer" Query="min-width:320">
+-                        <Style Selector="Label.onlySemiWideMode">
+-                            <Setter Property="IsVisible" Value="False"/>
+-                        </Style>
+-                    </ContainerQuery>
+-                                
+-                                
+-                                
+-                </Panel.Styles>
+-                
+-                <Border Background="{DynamicResource SectionBackgroundBrushDark}" BorderThickness="3" CornerRadius="20" BorderBrush="{DynamicResource BorderBrush}" >
+-                    <!-- <ScrollViewer FlowDirection="LeftToRight" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"> -->
+-                    <!--BOTTOM MENU-->
+-                    
+-                        <controls:ResponsiveGridCarousel  GridColumnDefinitions="*,*,*" Breakpoint="700">
+-                            
+-                                <!--INFO GRID-->
+-                                <Grid RowDefinitions="*,5*" IsVisible="True">
+-                    
+-                                    <Label Classes="h1" Grid.Row="0" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" Content="{x:Static lang:Resources.InfoSection}"/>
+-                        
+-                                    <!--INFO ITEMS GRID-->
+-                                    <Grid  Grid.Row="1" Grid.Column="0"  HorizontalAlignment="Stretch" VerticalAlignment="Stretch" RowDefinitions="*,*,*,*,*">
+-                                        
+-                                        <Border  
+-                                            Container.Name="InfosContainer" Container.Sizing="Width"
+-                                            Grid.Row="0" DockPanel.Dock="Top" Classes="panelItem" Padding="2"  HorizontalAlignment="Center" VerticalAlignment="Center">
+-                                            <StackPanel 
+-                                                Orientation="Horizontal" 
+-                                                HorizontalAlignment="Center"
+-                                            >
+-                                                
+-                                                <Label  VerticalAlignment="Center" Content="{x:Static lang:Resources.CurrentPstate}"/>
+-                                                <Label  VerticalAlignment="Center" FontWeight="Bold" Content="{Binding SelectedGpu.LatestGpuMetrics.GpuPState,Converter={StaticResource PStateFriendlyNameConverter}, FallbackValue=0000}"/>
++                            </ScrollViewer>
++                        </Border>
++                        <Border Grid.Row="2" Classes="panel" VerticalAlignment="Stretch">
++                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                <StackPanel>
++                                    <TextBlock Classes="cardTitle" Text="Verlauf"/>
++                                    <TextBlock Classes="cardSub" Text="Takt- und Leistungsverläufe anzeigen."/>
++                                    <Button Classes="ghost" HorizontalAlignment="Left"
++                                            Command="{Binding OpenUsageGraphsWindowCommand}" CommandParameter="{Binding SelectedGpu}"
++                                            Content="Verlaufs-Graphen öffnen"/>
++                                </StackPanel>
++                            </ScrollViewer>
++                        </Border>
++                    </Grid>
++                </Grid>
++            </TabItem>
+ 
+-                                
+-                                            </StackPanel>
+-                                        </Border>
+-                                
+-                                        <Border 
+-                                            Container.Name="InfosContainer" Container.Sizing="Width"
+-                                            Grid.Row="1" DockPanel.Dock="Top" Classes="panelItem" Padding="2"   HorizontalAlignment="Center" VerticalAlignment="Center">
+-                                            <StackPanel 
+-                                                Orientation="Horizontal" 
+-                                                HorizontalAlignment="Center"
+-                                            >
+-                                
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextPowerLimit}"/>
+-                                                <Label Classes="onlySemiWideMode" VerticalAlignment="Center" Content="PL:"/>
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextCurrent}"/>
+-                                                <Label VerticalAlignment="Center" FontWeight="Bold" Content="{Binding SelectedGpu.LatestGpuMetrics.PowerLimitCurrentMilliW,Converter={StaticResource WattsConverter}, FallbackValue=0000}"/> 
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextMin}"/>
+-                                                <Label Classes="onlySemiWideMode"  VerticalAlignment="Center" Content="|"/>
+-                                                <Label VerticalAlignment="Center" Foreground="Aquamarine" FontWeight="Bold" Content="{Binding SelectedGpu.GpuPowerLimitMinW, FallbackValue=0000}"/> 
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextMax}"/>
+-                                                <Label Classes="onlySemiWideMode"  VerticalAlignment="Center" Content="-"/>
+-                                                <Label VerticalAlignment="Center" Foreground="Coral" FontWeight="Bold" Content="{Binding SelectedGpu.GpuPowerLimitMaxW, FallbackValue=0000}"/> 
++            <!-- ============ TUNING (NVML + MCLK inline + Profile) ============ -->
++            <TabItem Header="Tuning">
++                <Grid ColumnDefinitions="*,*" Margin="0,6,0,0">
++                    <Grid Grid.Column="0" RowDefinitions="*" Margin="0,0,5,0">
++                        <!-- T18: MCLK inline im Haupt-Grid (kein separates Panel/Fenster); skalierende Spalten (Auto,*,Auto); Buttons gepinnt (Auto-Row, nie geclippt). -->
++                        <Border Classes="panel" VerticalAlignment="Stretch">
++                            <Grid RowDefinitions="*,Auto">
++                                <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                    <StackPanel>
++                                        <TextBlock Classes="cardTitle" Text="Takt &amp; Leistung"/>
++                                        <TextBlock Classes="cardSub" Text="Offsets und Power-Limit. Slider oder Wertefeld — beide synkron. MCLK (Speichertakt) inline."/>
++                                        <Grid ColumnDefinitions="Auto,*,Auto" RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="10" ColumnSpacing="8" Margin="0,8,0,0">
++                                            <TextBlock Grid.Row="0" Classes="metricLabel" Text="Kern-Offset"/>
++                                            <Slider Grid.Row="0" Grid.Column="1" Value="{Binding TunerCurrentCoreOffset, Mode=TwoWay}"
++                                                    Minimum="{Binding SelectedGpu.ClockCoreMinMhz, FallbackValue=0}" Maximum="{Binding SelectedGpu.ClockCoreMaxMhz, FallbackValue=2000}"
++                                                    VerticalAlignment="Center"/>
++                                            <NumericUpDown Grid.Row="0" Grid.Column="2" Value="{Binding TunerCurrentCoreOffset, Mode=TwoWay, FallbackValue=0, Converter={StaticResource EmptyNumericConverter}}"
++                                                           Minimum="{Binding SelectedGpu.ClockCoreMinMhz, FallbackValue=0}" Maximum="{Binding SelectedGpu.ClockCoreMaxMhz, FallbackValue=2000}"
++                                                           FormatString="0" HorizontalAlignment="Stretch"/>
+ 
+-                                
+-                                            </StackPanel>
+-                                        </Border>
+-                                        
+-                                        <Border 
+-                                            Container.Name="InfosContainer" Container.Sizing="Width"
+-                                            Grid.Row="2" DockPanel.Dock="Top" Classes="panelItem" Padding="2"   HorizontalAlignment="Center" VerticalAlignment="Center">
+-                                            <StackPanel 
+-                                                Orientation="Horizontal" 
+-                                                HorizontalAlignment="Center"
+-                                                
+-                                            >
+-                                
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextTemps}"/>
+-                                                <Label Classes="onlySemiWideMode" VerticalAlignment="Center" Content="Max Temps:"/>
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextThrottle}"/>
+-                                                <Label VerticalAlignment="Center" Foreground="Coral" FontWeight="Bold" Content="{Binding SelectedGpu.GpuTemperatureThresholdThrottle, FallbackValue=00}"/> 
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextSlowdown}"/>
+-                                                <Label Classes="onlySemiWideMode"  VerticalAlignment="Center" Content="-"/>
+-                                                <Label VerticalAlignment="Center" Foreground="OrangeRed" FontWeight="Bold" Content="{Binding SelectedGpu.GpuTemperatureThresholdSlowdown,FallbackValue=00}"/> 
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextShutdown}"/>
+-                                                <Label Classes="onlySemiWideMode"  VerticalAlignment="Center" Content="-"/>
+-                                                <Label VerticalAlignment="Center" Foreground="DarkRed" FontWeight="Bold" Content="{Binding SelectedGpu.GpuTemperatureThresholdShutdown,FallbackValue=00}"/> 
++                                            <TextBlock Grid.Row="1" Classes="metricLabel" Text="Speicher-Offset"/>
++                                            <Slider Grid.Row="1" Grid.Column="1" Value="{Binding TunerCurrentMemoryOffset, Mode=TwoWay}"
++                                                    Minimum="{Binding SelectedGpu.ClockMemMinMhz, FallbackValue=0}" Maximum="{Binding SelectedGpu.ClockMemMaxMhz, FallbackValue=2000}"
++                                                    VerticalAlignment="Center"/>
++                                            <NumericUpDown Grid.Row="1" Grid.Column="2" Value="{Binding TunerCurrentMemoryOffset, Mode=TwoWay, FallbackValue=0, Converter={StaticResource EmptyNumericConverter}}"
++                                                           Minimum="{Binding SelectedGpu.ClockMemMinMhz, FallbackValue=0}" Maximum="{Binding SelectedGpu.ClockMemMaxMhz, FallbackValue=2000}"
++                                                           FormatString="0" HorizontalAlignment="Stretch"/>
+ 
+-                                
+-                                            </StackPanel>
+-                                        </Border>
+-                                        
+-                                        <Border 
+-                                            Container.Name="InfosContainer" Container.Sizing="Width"
+-                                            Grid.Row="3" DockPanel.Dock="Top" Classes="panelItem" Padding="2"   HorizontalAlignment="Center" VerticalAlignment="Center">
+-                                            <StackPanel 
+-                                                Orientation="Horizontal" 
+-                                                HorizontalAlignment="Center"
+-                                        
+-                                            >
+-                                
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextMemoryStats}"/>
+-                                                <Label Classes="onlySemiWideMode" VerticalAlignment="Center" Content="Mem:"/>
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextFree}"/>
+-                                                <Label VerticalAlignment="Center" Foreground="LightGreen" FontWeight="Bold" 
+-                                                       Content="{Binding SelectedGpu.LatestGpuMetrics.MemoryFreeB,Converter={StaticResource BytesConverter},ConverterParameter=MB,StringFormat=\{0:0.00\}, FallbackValue=00000}"/> 
+-                                                <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="{x:Static lang:Resources.TextOutOf}"/>
+-                                                <Label Classes="onlySemiWideMode"  VerticalAlignment="Center" Content="-"/>
+-                                                <Label VerticalAlignment="Center"  FontWeight="Bold" 
+-                                                       Content="{Binding SelectedGpu.LatestGpuMetrics.MemoryTotalB,Converter={StaticResource BytesConverter},ConverterParameter=MB,StringFormat=\{0:0.00\},FallbackValue=00000}"/> 
++                                            <TextBlock Grid.Row="2" Classes="metricLabel" Text="Power-Limit"/>
++                                            <Slider Grid.Row="2" Grid.Column="1" Value="{Binding TunerCurrentPowerLimitW, Mode=TwoWay}"
++                                                    Minimum="{Binding SelectedGpu.GpuPowerLimitMinW, FallbackValue=0}" Maximum="{Binding SelectedGpu.GpuPowerLimitMaxW, FallbackValue=400}"
++                                                    VerticalAlignment="Center"/>
++                                            <NumericUpDown Grid.Row="2" Grid.Column="2" Value="{Binding TunerCurrentPowerLimitW, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, FallbackValue=0, Converter={StaticResource EmptyNumericConverter}}"
++                                                           Minimum="{Binding SelectedGpu.GpuPowerLimitMinMilliW, Converter={StaticResource WattsConverter}, FallbackValue=0}"
++                                                           Maximum="{Binding SelectedGpu.GpuPowerLimitMaxMilliW, Converter={StaticResource WattsConverter}, FallbackValue=400}"
++                                                           FormatString="0" HorizontalAlignment="Stretch"/>
+ 
+-                                
+-                                            </StackPanel>
+-                                        </Border>
+-                                        
+-                                        <!-- <Border  -->
+-                                        <!--     Container.Name="InfosContainer" Container.Sizing="Width" -->
+-                                        <!--     Grid.Row="4" DockPanel.Dock="Top" Classes="panelItem" Padding="2"   HorizontalAlignment="Center" VerticalAlignment="Center"> -->
+-                                        <!--     <StackPanel  -->
+-                                        <!--         Orientation="Horizontal"  -->
+-                                        <!--         HorizontalAlignment="Center" -->
+-                                        <!-- -->
+-                                        <!--     > -->
+-                                        <!-- -->
+-                                        <!--         <Label Classes="onlyWideMode" VerticalAlignment="Center" Content="Applicato:"/> -->
+-                                        <!--         <Label  VerticalAlignment="Center" Content="Core:"/> -->
+-                                        <!--         <Label IsVisible="{Binding IsTunerCoreOffset}" VerticalAlignment="Center" Content="+"/> -->
+-                                        <!--         <Label IsVisible="{Binding IsTunerCoreRange}" VerticalAlignment="Center" Content="{Binding SelectedGpu.LatestGpuMetrics.AppliedCoreMinClockMhz, FallbackValue=0}"/> -->
+-                                        <!--         <Label IsVisible="{Binding IsTunerCoreRange}" VerticalAlignment="Center" Content="-"/> -->
+-                                        <!--         <Label VerticalAlignment="Center" Foreground="LightGreen" FontWeight="Bold"  -->
+-                                        <!--                Content="{Binding SelectedGpu.LatestGpuMetrics.AppliedCoreOverclockMhz, FallbackValue=0}"/>  -->
+-                                        <!--         <Label  VerticalAlignment="Center" Content="Mem:"/> -->
+-                                        <!--         <Label IsVisible="{Binding IsTunerCoreOffset}" VerticalAlignment="Center" Content="+"/> -->
+-                                        <!--         <Label IsVisible="{Binding IsTunerCoreRange}" VerticalAlignment="Center" Content="{Binding SelectedGpu.LatestGpuMetrics.AppliedMemoryMinClockMhz, FallbackValue=0}"/> -->
+-                                        <!--         <Label IsVisible="{Binding IsTunerCoreRange}" VerticalAlignment="Center" Content="-"/> -->
+-                                        <!--          -->
+-                                        <!--         <Label VerticalAlignment="Center" Foreground="LightGreen" FontWeight="Bold"  -->
+-                                        <!--                Content="{Binding SelectedGpu.LatestGpuMetrics.AppliedMemoryOverclockMhz, FallbackValue=0}"/>  -->
+-                                        <!-- -->
+-                                        <!--     </StackPanel> -->
+-                                        <!-- </Border> -->
+-                                        
+-                                        <Border 
+-                                            Container.Name="InfosContainer" Container.Sizing="Width"
+-                                            Grid.Row="4" DockPanel.Dock="Top" Classes="panelItem" Padding="2"    HorizontalAlignment="Center" VerticalAlignment="Center">
+-                                            <StackPanel 
+-                                                Orientation="Horizontal" 
+-                                                HorizontalAlignment="Center"
+-                                        
+-                                            >
+-                                
+-                                                <Label VerticalAlignment="Center" Content="{x:Static lang:Resources.TextNvidiaDriverVersionShort}"/>
+-                                                <Label VerticalAlignment="Center" FontWeight="Bold" Content="{Binding SelectedGpu.DriverVersion, FallbackValue=Unknown}"/> 
++                                            <TextBlock Grid.Row="3" Classes="metricLabel" Text="Voltage-Offset"/>
++                                            <Slider Grid.Row="3" Grid.Column="1" Value="{Binding TunerCurrentVoltageOffsetMv, Mode=TwoWay}"
++                                                    Minimum="-200" Maximum="200" VerticalAlignment="Center"/>
++                                            <NumericUpDown Grid.Row="3" Grid.Column="2" Value="{Binding TunerCurrentVoltageOffsetMv, Mode=TwoWay, FallbackValue=0, Converter={StaticResource EmptyNumericConverter}}"
++                                                           Minimum="-200" Maximum="200" FormatString="0" HorizontalAlignment="Stretch"/>
+ 
+-                                
+-                                            </StackPanel>
+-                                        </Border>
++                                            <TextBlock Grid.Row="4" Classes="metricLabel" Text="MCLK-Offset"/>
++                                            <Slider Grid.Row="4" Grid.Column="1" Value="{Binding TunerMclkOffsetMhz, Mode=TwoWay}" Minimum="0" Maximum="1200" VerticalAlignment="Center"/>
++                                            <NumericUpDown Grid.Row="4" Grid.Column="2" Value="{Binding TunerMclkOffsetMhz, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, FallbackValue=0, Converter={StaticResource EmptyNumericConverter}}" Minimum="0" Maximum="1200" FormatString="0" HorizontalAlignment="Stretch"/>
++                                        </Grid>
++                                        <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="6" Margin="0,10,0,0">
++                                            <TextBlock Grid.Row="0" Classes="metricLabel" Text="GPC-Takt (live)"/>
++                                            <TextBlock Grid.Row="0" Grid.Column="1" Classes="metricValue" Text="{Binding TelemGpcMhz, StringFormat=\{0:0\} MHz, FallbackValue=—}"/>
++                                            <TextBlock Grid.Row="1" Classes="metricLabel" Text="Speichertakt (live)"/>
++                                            <TextBlock Grid.Row="1" Grid.Column="1" Classes="metricValue" Text="{Binding TelemDramMhz, StringFormat=\{0:0\} MHz, FallbackValue=—}"/>
++                                            <TextBlock Grid.Row="2" Classes="metricLabel" Text="Power-Limit (live)"/>
++                                            <TextBlock Grid.Row="2" Grid.Column="1" Classes="metricValue" Text="{Binding TelemPowerLimitW, StringFormat=\{0:0\} W, FallbackValue=—}"/>
++                                            <TextBlock Grid.Row="3" Classes="metricLabel" Text="NVVDD (live)"/>
++                                            <TextBlock Grid.Row="3" Grid.Column="1" Classes="metricValue" Text="{Binding TelemNvvddCurrMv, StringFormat=\{0:0.0\} mV, FallbackValue=—}"/>
++                                            <TextBlock Grid.Row="4" Classes="metricLabel" Text="MCLK-Offset (live)"/>
++                                            <TextBlock Grid.Row="4" Grid.Column="1" Classes="metricValue" Text="{Binding TelemMclkOffsetMhz, StringFormat=\{0:0\} MHz, FallbackValue=—}"/>
++                                        </Grid>
++                                    </StackPanel>
++                                </ScrollViewer>
++                                <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="10" Margin="0,10,0,0">
++                                    <Button Classes="accent" Command="{Binding ApplyTempTunerSettingsCommand}" Content="Anwenden"/>
++                                    <Button Classes="ghost" Command="{Binding ResetTunerOptionsCommand}" Content="Zurücksetzen"/>
++                                    <Button Classes="ghost" Command="{Binding ResetAllToStockCommand}" Content="Alles auf Stock"/>
++                                </StackPanel>
++                            </Grid>
++                        </Border>
++                    </Grid>
++                    <Grid Grid.Column="1" RowDefinitions="*">
++                        <Border Classes="panel" VerticalAlignment="Stretch">
++                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                <StackPanel>
++                                    <TextBlock Classes="cardTitle" Text="Profile"/>
++                                    <TextBlock Classes="cardSub" Text="Oc-Profile laden, speichern und als Startup-Profil nutzen."/>
++                                    <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,6,0,8">
++                                        <CheckBox IsChecked="{Binding IsStartupProfileChecked}" Command="{Binding SaveStartupProfileCommand}"
++                                                  CommandParameter="{Binding #CurrentSelectedProfileCombobox.SelectedItem}" VerticalAlignment="Center"
++                                                  Content="Als Startup-Profil"/>
++                                        <TextBlock Classes="metricLabel" VerticalAlignment="Center" Text="{Binding SelectedStartupProfile.Name, FallbackValue=—}"/>
++                                    </StackPanel>
++                                    <ComboBox SelectedItem="{Binding SelectedOcProfile}" ItemsSource="{Binding OcProfilesList}"
++                                              x:Name="CurrentSelectedProfileCombobox" MinHeight="42">
++                                        <ComboBox.ItemTemplate>
++                                            <DataTemplate>
++                                                <TextBlock Text="{Binding Name}"/>
++                                            </DataTemplate>
++                                        </ComboBox.ItemTemplate>
++                                    </ComboBox>
++                                    <Grid ColumnDefinitions="*,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="8" ColumnSpacing="8" Margin="0,10,0,0">
++                                        <TextBox Grid.Row="0" Grid.ColumnSpan="3" Text="{Binding TunerCurrentProfileName, FallbackValue=''}"
++                                                 PlaceholderText="Neuer Profil-Name"/>
++                                        <Button Grid.Row="1" Grid.Column="0" Classes="ghost" Command="{Binding LoadProfileButtonClickedCommand}" Content="Laden"/>
++                                        <Button Grid.Row="1" Grid.Column="1" Classes="ghost" Command="{Binding DeleteOcProfileCommand}" Content="Löschen"/>
++                                        <Button Grid.Row="1" Grid.Column="2" Classes="accent" Command="{Binding SaveTempTunerSettingsToProfileAndUpdateFileCommand}" Content="Speichern"/>
+                                     </Grid>
++                                </StackPanel>
++                            </ScrollViewer>
++                        </Border>
++                    </Grid>
++                </Grid>
++            </TabItem>
++
++            <!-- ============ FAN (Mem-Temp-Kurve + NVML-Kurven) ============ -->
++            <TabItem Header="Fan">
++                <Grid ColumnDefinitions="*,*" Margin="0,6,0,0">
++                    <!-- Linke Spalte: Kurve-Editor stretcht (ListBox füllt), Buttons gepinnt unten (nie abgeschnitten) -->
++                    <Grid Grid.Column="0" RowDefinitions="*,Auto" Margin="0,0,5,0">
++                        <Border Grid.Row="0" Classes="panel" VerticalAlignment="Stretch"
++                                IsEnabled="{Binding SelectedGpu.Capabilities.FanControl, FallbackValue=false}">
++                            <Grid RowDefinitions="Auto,Auto,Auto,Auto,*">
++                                <TextBlock Grid.Row="0" Classes="cardTitle" Text="Lüfter · Kurven-Steuerung"/>
++                                <TextBlock Grid.Row="1" Classes="cardSub" Text="Lüftersteuerung über gewählte Temperatur-Quelle(n). Punkte: Temp (°C) → Lüfter (%)."/>
++                                <Grid Grid.Row="2" ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" RowSpacing="6" Margin="0,6,0,8">
++                                    <TextBlock Grid.Row="0" Classes="metricLabel" Text="Speichertemperatur (GDDR6X)"/>
++                                    <TextBlock Grid.Row="0" Grid.Column="1" Classes="metricValue" Text="{Binding TelemGddr6xC, StringFormat=\{0:0.0\} °C, FallbackValue=—}"/>
++                                    <TextBlock Grid.Row="1" Classes="metricLabel" Text="Lüftergeschwindigkeit"/>
++                                    <TextBlock Grid.Row="1" Grid.Column="1" Classes="metricValue" FontSize="18" Foreground="#9ece6a" Text="{Binding TelemFanPct, StringFormat=\{0:0\} %, FallbackValue=—}"/>
+                                 </Grid>
+-                    
+-                                <!--TUNER GRID-->
+-                                <controls:CarousellableBorder  Grid.Column="1"  Classes="lightSection" >
+-                                    <Grid RowDefinitions="*,5*"
+-                                            >
+-                            
+-                                        <Grid.Styles>
+-                                            <ContainerQuery Name="InfosContainer" Query="max-width:320">
+-                                                <Style Selector="Label.onlyWideMode">
+-                                                    <Setter Property="IsVisible" Value="False"/>
+-                                                </Style>
+-                                        
+-                                        
+-                                        
+-                                            </ContainerQuery>
+-                                    
+-                                            <ContainerQuery Name="InfosContainer" Query="min-width:320">
+-                                                <Style Selector="Label.onlySemiWideMode">
+-                                                    <Setter Property="IsVisible" Value="False"/>
+-                                                </Style>
+-                                            </ContainerQuery>
+-                                    
+-                                    
+-                                    
+-                                        </Grid.Styles>
+-                                        
+-                                        <Label Classes="h1" Grid.Row="0" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" Content="{x:Static lang:Resources.TunerSection}"/>
+-                                
+-                                        <!--TUNER ITEMS STACK PANEL-->
+-                                        <!-- <StackPanel Spacing="20" Grid.Row="1" Grid.Column="0"  HorizontalAlignment="Stretch" VerticalAlignment="Stretch"> -->
+-                                        <Grid Container.Name="InfosContainer" Container.Sizing="Width" RowDefinitions="*,*,*,*,*" Grid.Row="1" Grid.Column="0"  HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+-                                        <!-- <DockPanel  Grid.Row="1" Grid.Column="0"  HorizontalAlignment="Stretch" VerticalAlignment="Stretch"> -->
+-                                        
+-                                            <Grid.Styles>
+-                                                <Style Selector="Border.panelItem">
+-                                                    <Setter Property="Margin" Value="5,0,5,0"/>
+-                                                </Style>
+-                                            </Grid.Styles>
+-                                        
+-                                            <Border  DockPanel.Dock="Top"  Classes.flashing="{Binding FlashingAnimationRunning}" Classes="panelItem"  HorizontalAlignment="Stretch" VerticalAlignment="Center">
+-                                                <DockPanel
+-                                                    LastChildFill="True"
+-                                                    Classes.tunerOverdrive = "{Binding IsTunerCoreOverdrive}"
+-                                                    Classes.tunerOffset = "{Binding IsTunerCoreOffset}"
+-                                                    Classes.tunerRange = "{Binding IsTunerCoreRange}"
+-                                                >
+-                                    
+-                                                    <Label Classes="onlyWideMode" DockPanel.Dock="Left" VerticalAlignment="Center" Content="{x:Static lang:Resources.TunerCoreOffset}"/>
+-                                                    <Label Classes="onlySemiWideMode" DockPanel.Dock="Left" VerticalAlignment="Center" Content="C:"/>
+-                                                    <Label Classes="tunerSymbol" DockPanel.Dock="Left" VerticalAlignment="Center" FontWeight="Bold" /> 
+-                                                    <TextBox Classes="tunerStyle" IsVisible="{Binding IsTunerCoreRange}" DockPanel.Dock="Left" VerticalAlignment="Center" FontWeight="Bold" Text="{Binding TunerCurrentCoreMinClock}" /> 
+-                                                    <Label Classes="tunerLabel" DockPanel.Dock="Right" VerticalAlignment="Center" FontWeight="Bold" /> 
+-                                                    
+-                                                    <NumericUpDown  DockPanel.Dock="Right" Minimum="{Binding SelectedGpu.ClockCoreMinMhz, FallbackValue=0}" Maximum="{Binding SelectedGpu.ClockCoreMaxMhz, FallbackValue=10000}" FormatString="0"
+-                                                                    Background="Transparent" BorderBrush="Transparent" 
+-                                                                    TextAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" Value="{Binding TunerCurrentCoreOffset,FallbackValue=0000}"/> 
+-                                                    
+-                                                    <Label />
+-                                                    
+-                                                    
+-                                                    <Panel>
+-                                                        <Slider IsVisible="{Binding IsTunerCoreOffset}" DockPanel.Dock="Right" Height="35" VerticalAlignment="Top" HorizontalAlignment="Stretch" 
+-                                                                Minimum="{Binding SelectedGpu.ClockCoreMinMhz, FallbackValue=0}"
+-                                                                Maximum="{Binding SelectedGpu.ClockCoreMaxMhz, FallbackValue=10000}"
+-                                                                Value="{Binding TunerCurrentCoreOffset}"
+-                                                                
+-                                                                
+-                                                        />
+-                                        
+-                                                        <controls1:RangeSlider IsVisible="{Binding IsTunerCoreRange}"
+-                                                                                Minimum="{Binding SelectedGpu.ClockCoreMinMhz, FallbackValue=0}" Maximum="{Binding SelectedGpu.ClockCoreMaxMhz, FallbackValue=10000}"
+-                                                                               LowerSelectedValue="{Binding TunerCurrentCoreMinClock}" UpperSelectedValue="{Binding TunerCurrentCoreOffset}" 
+-                                                                               IsThumbOverlap="False" Height="35"/>
+-                                                    </Panel>
+-                                                    
+-                                                </DockPanel>
+-                                            </Border>
+-                                    
+-                                            <Border Grid.Row="1" DockPanel.Dock="Top"   Classes.flashing="{Binding FlashingAnimationRunning}" Classes="panelItem"   HorizontalAlignment="Stretch" VerticalAlignment="Center">
+-                                                <DockPanel LastChildFill="True"
+-                                                           
+-                                                           Classes.tunerOverdrive = "{Binding IsTunerMemOverdrive}"
+-                                                           Classes.tunerOffset = "{Binding IsTunerMemOffset}"
+-                                                           Classes.tunerRange = "{Binding IsTunerMemRange}"
+-                                                           >
+-                                
+-                                                    <Label Classes="onlyWideMode" DockPanel.Dock="Left" VerticalAlignment="Center" Content="{x:Static lang:Resources.TunerMemoryOffset}"/>
+-                                                    <Label Classes="onlySemiWideMode" DockPanel.Dock="Left" VerticalAlignment="Center" Content="M:"/>
+-                                                    <Label Classes="tunerSymbol" DockPanel.Dock="Left" VerticalAlignment="Center" FontWeight="Bold" /> 
+-                                                    <TextBox Classes="tunerStyle" IsVisible="{Binding IsTunerCoreRange}" DockPanel.Dock="Left" VerticalAlignment="Center" FontWeight="Bold" Text="{Binding TunerCurrentMemoryMinClock}" /> 
+-                                                    
+-                                                    <Label Classes="tunerLabel" DockPanel.Dock="Right" VerticalAlignment="Center" FontWeight="Bold" />
+-                                                    
+-                                                    
+-                                                    <NumericUpDown DockPanel.Dock="Right" Minimum="{Binding SelectedGpu.ClockMemMinMhz, FallbackValue=0}" Maximum="{Binding SelectedGpu.ClockCoreMaxMhz, FallbackValue=10000}"
+-                                                                   FormatString="0" Background="Transparent" BorderBrush="Transparent" 
+-                                                                   
+-                                                                   TextAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" Value="{Binding TunerCurrentMemoryOffset,FallbackValue=0000}"/> 
+-                                                    
+-                                                    <Panel>
+-                                                        <Slider IsVisible="{Binding IsTunerMemOffset}" DockPanel.Dock="Right"  Height="35" VerticalAlignment="Top" HorizontalAlignment="Stretch"
+-                                                                Minimum="{Binding SelectedGpu.ClockMemMinMhz, FallbackValue=0}"
+-                                                                Maximum="{Binding SelectedGpu.ClockMemMaxMhz, FallbackValue=10000}"
+-                                                                Value="{Binding TunerCurrentMemoryOffset}"
+-                                                                
+-                                                        />
+-                                                        
+-                                                        <controls1:RangeSlider IsVisible="{Binding IsTunerMemRange}"
+-                                                                               Minimum="{Binding SelectedGpu.ClockMemMinMhz, FallbackValue=0}" Maximum="{Binding SelectedGpu.ClockMemMaxMhz, FallbackValue=10000}"
+-                                                                               LowerSelectedValue="{Binding TunerCurrentMemoryMinClock}" UpperSelectedValue="{Binding TunerCurrentMemoryOffset}" 
+-                                                                               IsThumbOverlap="False" Height="35"/>
+-                                                    </Panel>
+-                                                </DockPanel>
+-                                            </Border>
+-                                    
+-                                            <Border Grid.Row="2" DockPanel.Dock="Top"  Classes.flashing="{Binding FlashingAnimationRunning}" Classes="panelItem" HorizontalAlignment="Stretch" VerticalAlignment="Center">
+-                                                <DockPanel LastChildFill="True"
+-                                                           IsEnabled="{Binding SelectedGpu?.Capabilities.PowerLimit, FallbackValue=false}"
+-                                                           >
+-                            
+-                                                    <Label Classes="onlyWideMode" DockPanel.Dock="Left" VerticalAlignment="Center" Content="{x:Static lang:Resources.TunerPowerLimit}"/>
+-                                                    <Label Classes="onlySemiWideMode" DockPanel.Dock="Left" VerticalAlignment="Center" Content="P:"/>
+-                                                    
+-                                                    
+-                                                    <Label  DockPanel.Dock="Right"  VerticalAlignment="Center" FontWeight="Bold" Content="W"/> 
+-                                                    <NumericUpDown DockPanel.Dock="Right"  FormatString="0" Minimum="{Binding SelectedGpu.GpuPowerLimitMinMilliW,Converter={StaticResource WattsConverter}, FallbackValue=0}" 
+-                                                                   Maximum="{Binding SelectedGpu.GpuPowerLimitMaxMilliW,Converter={StaticResource WattsConverter}, FallbackValue=400}" 
+-                                                                   Background="Transparent" BorderBrush="Transparent" TextAlignment="Center" VerticalAlignment="Center"
+-                                                                   FontWeight="Bold" Value="{Binding TunerCurrentPowerLimitW,FallbackValue=000,Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/> 
++                                <StackPanel Grid.Row="3" Margin="0,2,0,6">
++                                    <TextBlock Classes="cardSub" Text="Lüfter folgt welcher Temperatur?  1 = diese · 2 = höchste von beiden · 3 = höchste (auto)"/>
++                                    <WrapPanel Margin="0,4,0,0">
++                                        <CheckBox IsChecked="{Binding FanSourceCore, Mode=TwoWay}" Margin="0,0,14,4"><TextBlock Text="Core"/></CheckBox>
++                                        <CheckBox IsChecked="{Binding FanSourceHotspot, Mode=TwoWay}" Margin="0,0,14,4"><TextBlock Text="Hotspot"/></CheckBox>
++                                        <CheckBox IsChecked="{Binding FanSourceMem, Mode=TwoWay}" Margin="0,0,14,4"><TextBlock Text="Speicher (GDDR6X)"/></CheckBox>
++                                    </WrapPanel>
++                                </StackPanel>
++                                 <ScrollViewer Grid.Row="4" VerticalScrollBarVisibility="Auto">
++                                 <ListBox ItemsSource="{Binding MemTempFanPoints}" SelectedItem="{Binding SelectedMemTempFanPoint}"
++                                         MinHeight="80" Background="#14141f" BorderBrush="#2b2b44" BorderThickness="1">
++                                    <ListBox.ItemTemplate>
++                                        <DataTemplate>
++                                            <Grid ColumnDefinitions="Auto,*,Auto,*,Auto" ColumnSpacing="6" Margin="2,3">
++                                                <TextBlock Grid.Column="0" Classes="metricLabel" Text="ab" VerticalAlignment="Center"/>
++                                                <NumericUpDown Grid.Column="1" Value="{Binding TempC, Mode=TwoWay, Converter={StaticResource EmptyNumericConverter}}" Minimum="0" Maximum="100" FormatString="0" HorizontalAlignment="Stretch"/>
++                                                <TextBlock Grid.Column="2" Classes="metricLabel" Text="°C → Lüfter" VerticalAlignment="Center"/>
++                                                <NumericUpDown Grid.Column="3" Value="{Binding FanPct, Mode=TwoWay, Converter={StaticResource EmptyNumericConverter}}" Minimum="0" Maximum="100" FormatString="0" HorizontalAlignment="Stretch"/>
++                                                <TextBlock Grid.Column="4" Classes="metricLabel" Text="%" VerticalAlignment="Center"/>
++                                            </Grid>
++                                        </DataTemplate>
++                                    </ListBox.ItemTemplate>
++                                </ListBox>
++                                  </ScrollViewer>
++                            </Grid>
++                        </Border>
++                        <WrapPanel Grid.Row="1" Margin="0,0,0,10">
++                            <Button Classes="ghost" Margin="0,0,8,8" Command="{Binding AddMemTempFanPointCommand}" Content="Punkt hinzufügen"/>
++                            <Button Classes="ghost" Margin="0,0,8,8" Command="{Binding RemoveMemTempFanPointCommand}" CommandParameter="{Binding SelectedMemTempFanPoint}" Content="Punkt entfernen"/>
++                            <Button Classes="accent" Margin="0,0,8,8" Command="{Binding ApplyMemTempFanCurveCommand}" Content="Kurve anwenden"/>
++                            <Button Classes="ghost" Margin="0,0,8,8" Command="{Binding ResetMemTempFanCommand}" Content="Auto zurücksetzen"/>
++                        </WrapPanel>
++                    </Grid>
++                    <Grid Grid.Column="1" RowDefinitions="*">
++                        <Border Classes="panel" VerticalAlignment="Stretch"
++                                IsEnabled="{Binding SelectedGpu.Capabilities.FanControl, FallbackValue=false}">
++                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                <StackPanel>
++                                    <TextBlock Classes="cardTitle" Text="Lüfter-Kurven (NVML)"/>
++                                    <TextBlock Classes="cardSub" Text="Klassische Lüfterkurven über Kerntemperatur + in Oc-Profil einbinden."/>
++                                    <ComboBox ItemsSource="{Binding FanCurvesList}" SelectedItem="{Binding SelectedFanCurve}" MinHeight="42">
++                                        <ComboBox.ItemTemplate>
++                                            <DataTemplate>
++                                                <TextBlock Text="{Binding Name}"/>
++                                            </DataTemplate>
++                                        </ComboBox.ItemTemplate>
++                                    </ComboBox>
++                                    <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,10,0,0">
++                                        <Button Classes="ghost" Command="{Binding OpenFanCurveEditorCommand}" Content="Neu"/>
++                                        <Button Classes="ghost" Command="{Binding OpenFanCurveEditorCommand}" CommandParameter="{Binding SelectedFanCurve}" Content="Bearbeiten"/>
++                                        <Button Classes="ghost" Command="{Binding DeleteSelectedFanProfileCommand}" Content="Löschen"/>
++                                    </StackPanel>
++                                    <CheckBox IsChecked="{Binding IsFanCurveIncludedInProfileChecked}" Margin="0,10,0,0"
++                                              Content="Lüfterkurve in Oc-Profil einbinden"/>
++                                </StackPanel>
++                            </ScrollViewer>
++                        </Border>
++                    </Grid>
++                </Grid>
++            </TabItem>
+ 
+-                                                    <Border DockPanel.Dock="Right"  HorizontalAlignment="Stretch">
+-                                                        
+-                                                        <Slider  Height="35" VerticalAlignment="Top" HorizontalAlignment="Stretch"
+-                                                                Minimum="{Binding SelectedGpu.GpuPowerLimitMinMilliW, FallbackValue=0}"
+-                                                                Maximum="{Binding SelectedGpu.GpuPowerLimitMaxMilliW, FallbackValue=10000000}"
+-                                                                Value="{Binding TunerCurrentPowerLimitMw}"
+-                                                                
+-                                                        />
+-                                                    </Border>
+-                                                    
+-                                                </DockPanel>
+-                                            </Border>
+-                                        
+-                                        <Border Grid.Row="3" DockPanel.Dock="Top"   
+-                                                Classes.flashing="{Binding FlashingAnimationRunning}" Classes="panelItem"  IsEnabled="{Binding SelectedGpu.Capabilities.GpuVoltageOffset, FallbackValue=false}"
+-                                                HorizontalAlignment="Stretch" VerticalAlignment="Center">
+-                                                <DockPanel LastChildFill="True"
+-                                                           >
+-                                
+-                                                    <Label Classes="onlyWideMode" DockPanel.Dock="Left" VerticalAlignment="Center" Content="V offset:"/>
+-                                                    <Label Classes="onlySemiWideMode" DockPanel.Dock="Left" VerticalAlignment="Center" Content="V:"/>
+-                                                    <!-- <Label DockPanel.Dock="Left" VerticalAlignment="Center" FontWeight="Bold" Content="+"/>  -->
+-                                                    
+-                                                    <Label Classes="tunerLabel" DockPanel.Dock="Right" VerticalAlignment="Center" FontWeight="Bold" Content="mV" />
+-                                                    
+-                                                    
+-                                                    <NumericUpDown DockPanel.Dock="Right" Minimum="{Binding SelectedGpu.VoltageCoreMinOffsetMv, FallbackValue=-100000}" 
+-                                                                   Maximum="{Binding SelectedGpu.VoltageCoreMaxOffsetMv, FallbackValue=3000}"
+-                                                                   FormatString="0" Background="Transparent" BorderBrush="Transparent" 
+-                                                                   
+-                                                                   TextAlignment="Center" VerticalAlignment="Center" FontWeight="Bold" Value="{Binding TunerCurrentVoltageOffsetMv,FallbackValue=0000}"/> 
+-                                                    
+-                                                    <Slider  DockPanel.Dock="Right"  Height="35" VerticalAlignment="Top" HorizontalAlignment="Stretch"
+-                                                            Minimum="{Binding SelectedGpu.VoltageCoreMinOffsetMv, FallbackValue=-10000}"
+-                                                            Maximum="{Binding SelectedGpu.VoltageCoreMaxOffsetMv, FallbackValue=10000}"
+-                                                            Value="{Binding TunerCurrentVoltageOffsetMv}"
+-                                                                
+-                                                    />
+-                                                </DockPanel>
+-                                            </Border>
+-                                    
+-                                            <Border Classes="panelItem" Grid.Row="4" DockPanel.Dock="Top"   Padding="4" HorizontalAlignment="Stretch" VerticalAlignment="Center">
+-                                                <DockPanel HorizontalAlignment="Stretch">
+-                                
+-                                                    <Button DockPanel.Dock="Left"  CornerRadius="10" Content="{x:Static lang:Resources.ButtonApply}" Command="{Binding ApplyTempTunerSettings}"/>
+-                                                    <Button DockPanel.Dock="Left" CornerRadius="10" Content="{x:Static lang:Resources.ButtonReset}" Command="{Binding ResetTunerOptions}"/>
+-                                                
+-                                                    <Button DockPanel.Dock="Right" CornerRadius="10" Content="{x:Static lang:Resources.ButtonSave}" Command="{Binding SaveTempTunerSettingsToProfileAndUpdateFileAsync}">
+-                                                        <ToolTip.Tip>
+-                                                            <StackPanel>
+-                                                                <TextBlock Text="{x:Static lang:Resources.TooltipSaveAsProfile}" />
+-                                                            </StackPanel>
+-                                                        </ToolTip.Tip>
+-                                                    </Button>
+-                                                    <TextBox Margin="15,0,0,0"  MinHeight="30" CornerRadius="10" VerticalAlignment="Center" VerticalContentAlignment="Center" HorizontalAlignment="Stretch" PlaceholderText="{x:Static lang:Resources.WatermarkNewProfileName}" UseFloatingPlaceholder="False" BorderThickness="0" Text="{Binding TunerCurrentProfileName,FallbackValue=''}"></TextBox>
+-                                
+-                                                </DockPanel>
+-                                            </Border>
+-                                        
+-                                    
+-                                        </Grid>
+-                                
+-                                    </Grid>
+-                            
+-                                </controls:CarousellableBorder>
+-                    
+-                                <!--FAN CURVE GRID-->
+-                                <Grid Grid.Column="2" RowDefinitions="*,5*">
+-                            
+-                                <!-- <Grid.Background> -->
+-                                <!--      -->
+-                                <!--     <LinearGradientBrush StartPoint="0%,50%" EndPoint="100%,50%"> -->
+-                                <!--         <GradientStop Color="{DynamicResource SectionBackgroundColorLight}" Offset="0.0"/> -->
+-                                <!--         <GradientStop Color="{DynamicResource SectionBackgroundColorDark}" Offset="0.2"/> -->
+-                                <!--     </LinearGradientBrush> -->
+-                                <!--      -->
+-                                <!-- </Grid.Background> -->
+-                            
+-                                    <Border Grid.Row="0" >
+-                                        <Label Classes="h1" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="Bold"  Content="{x:Static lang:Resources.FanCurveSection}"/>
+-                                    </Border>
+-                                    <!--FAN CURVE ITEMS BORDER-->
+-                                    <Border Classes="section" Grid.Column="0" Grid.Row="1"
+-                                            IsEnabled="{Binding SelectedGpu?.Capabilities.FanControl, FallbackValue=false}"
+-                                            >
+-                                        <DockPanel  HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+-                                        
+-                                            <Border DockPanel.Dock="Bottom" Classes="panelItem"    HorizontalAlignment="Center" VerticalAlignment="Top">
+-                                                <StackPanel 
+-                                                    Orientation="Horizontal" 
+-                                                    Spacing="15">
+-                                                    
+-                                                    <Button Command="{Binding  OpenFanCurveEditorCommand}" Content="{x:Static lang:Resources.ButtonNew}"/>
+-                                                    <Button Content="{x:Static lang:Resources.ButtonEdit}"  Command="{Binding  OpenFanCurveEditorCommand}" CommandParameter="{Binding SelectedFanCurve}"/>
+-                                                    <Button Classes="danger" Content="{x:Static lang:Resources.ButtonDelete}"  Command="{Binding DeleteSelectedFanProfile}"/>
+-                                                    <CheckBox Content="{x:Static lang:Resources.CheckboxEnableFanCurve}"  IsChecked="{Binding IsFanCurveIncludedInProfileChecked}" />
+-                                                </StackPanel>
+-                                            </Border>
+-                                        
+-                                            <ComboBox HorizontalAlignment="Stretch"
+-                                                  ItemsSource="{Binding FanCurvesList}"
+-                                                  SelectedItem="{Binding SelectedFanCurve}"
+-                                                  DockPanel.Dock="Bottom">
+ 
+-                                            <ComboBox.ItemTemplate>
+-                                                <DataTemplate>
+-                                                    <Label Content="{Binding Name}"/>
+-                                                </DataTemplate>
+-                                            </ComboBox.ItemTemplate>
+-                                        </ComboBox>
+-                                        
+-                                        <!-- <lvc:CartesianChart MinHeight="169" MinWidth="150" -->
+-                                        <!--                     SyncContext="{Binding SelectedFanCurve.GraphSyncObject}" -->
+-                                        <!--                     BorderThickness="0" Padding="0" Margin="0" -->
+-                                        <!--                     HorizontalAlignment="Stretch" VerticalAlignment="Stretch"  -->
+-                                        <!--                     Series="{Binding SelectedFanCurve.CurvePointsSeries}" -->
+-                                        <!--                     XAxes="{Binding FanCurveGraphXAxes}" -->
+-                                        <!--                     YAxes="{Binding FanCurveGraphYAxes}" -->
+-                                        <!--                     TooltipTextPaint="{Binding GraphTooltipTextPaint}" -->
+-                                        <!--                      -->
+-                                        <!--                     ZoomMode="X" -->
+-                                        <!--                     DockPanel.Dock="Top" -->
+-                                        <!-- /> -->
+-                                        
+-                                            <lvc:CartesianChart
+-                                            SyncContext="{Binding GraphSyncObject}"
+-                                            MinHeight="169" MinWidth="150"
+-                                            BorderThickness="0" Padding="0" Margin="0"
+-                                            HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+-                                            
+-                                            ZoomMode="X"
+-                                            XAxes="{Binding FanCurveGraphXAxes}"
+-                                            YAxes="{Binding FanCurveGraphYAxes}"
+-                                            
+-                                            Series = "{Binding FanCurveGraphSeries}"
+-                                            DockPanel.Dock="Top"
+-                                            >
+-                                            
+-                                            <!-- <lvc:CartesianChart.Series> -->
+-                                            <!-- -->
+-                                            <!--     ~1~Fan speed live indicator@1@ -->
+-                                            <!--     ~1~ <lvc:XamlLineSeries @1@ -->
+-                                            <!--     ~1~     Values="{Binding SelectedFanCurve.CurrentFanSpeedPoints}" @1@ -->
+-                                            <!--     ~1~     Name = "{x:Static lang:Resources.TextCurrentFanSpeed}" @1@ -->
+-                                            <!--     ~1~     YToolTipLabelFormatter="{Binding SelectedFanCurve.CurrentSpeedYFormatter}" @1@ -->
+-                                            <!--     ~1~     XToolTipLabelFormatter="{Binding SelectedFanCurve.CurrentSpeedXFormatter}" @1@ -->
+-                                            <!--     ~1~     LineSmoothness="0" @1@ -->
+-                                            <!--     ~1~     GeometryStroke="{lvc:SolidColorPaint Color='#560d0d', StrokeWidth='3'}"/> @1@ -->
+-                                            <!-- -->
+-                                            <!--     ~1~Fan curve graph@1@ -->
+-                                            <!--     <lvc:XamlLineSeries -->
+-                                            <!--         Values="{Binding SelectedFanCurveGraphPoints}" -->
+-                                            <!--         Fill="{lvc:SolidColorPaint Color='#1E90FF', StrokeWidth='3'}" -->
+-                                            <!--         Stroke="{lvc:SolidColorPaint Color='#1E90FF', StrokeWidth='3'}" -->
+-                                            <!--         GeometryStroke="{lvc:SolidColorPaint Color='#1E90FF', StrokeWidth='3'}" -->
+-                                            <!--         /> -->
+-                                            <!-- -->
+-                                            <!-- </lvc:CartesianChart.Series> -->
+-                                            
+-                                            <!-- <lvc:CartesianChart.XAxes> -->
+-                                            <!--     <lvc:XamlDateTimeAxis -->
+-                                            <!--         Name="Temperature (°C)" -->
+-                                            <!--         DateFormatter="{Binding LabelsFormatter}" -->
+-                                            <!--         AnimationsSpeed="0" -->
+-                                            <!--         SeparatorsPaint="{lvc:SolidColorPaint Color='64B4B4B4'}" -->
+-                                            <!--         CustomSeparators="{Binding Separators}"/> -->
+-                                            <!-- </lvc:CartesianChart.XAxes> -->
+-                                        </lvc:CartesianChart>
+-                                    </DockPanel>
+-                                        
++            <!-- ============ EXPERTE (Silicon-Tuner, gated) ============ -->
++            <TabItem Header="Experte" IsVisible="{Binding IsExpertMode}">
++                <Grid ColumnDefinitions="*,*" Margin="0,6,0,0">
++                    <Grid Grid.Column="0" RowDefinitions="*" Margin="0,0,5,0">
++                        <Border Classes="panel" VerticalAlignment="Stretch">
++                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                <StackPanel>
++                                    <Border Background="#3a2a1a" BorderBrush="#e0af68" BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,10">
++                                        <TextBlock TextWrapping="Wrap" Foreground="#e0af68" FontWeight="SemiBold" FontSize="13"
++                                                   Text="⚠ Experten-Modus — tiefes NVAPI-Tuning (XBAR/MCLK/Voltages). Änderungen auf eigenes Risiko; kann Instabilität verursachen."/>
+                                     </Border>
+-                                </Grid>
+-                                
+-                        </controls:ResponsiveGridCarousel>
+-                    <!-- </ScrollViewer> -->
+-                </Border>
+-            
+-            
+-            </Panel>
+-            
+-           
+-            <!--TOP BAR -->
+-            
+-            
+-            <Border Classes="panelBar"
+-                    Grid.Column="1" Grid.Row="0"
+-                    >
+-                
+-                <UniformGrid Rows="1" >
+-                    <Button  Command="{Binding OpenSettingsWindowCommand}">
+-                        <Image Source="avares://SLimit.Gui/Assets/icons/gear-icon.png" />
+-                        <ToolTip.Tip>
+-                            <StackPanel>
+-                                <TextBlock Text="{x:Static lang:Resources.TooltipApplicationSettings}"/>
+-                            </StackPanel>
+-                        </ToolTip.Tip>
+-                    </Button>
+-                    <Button Grid.Row="1" Command="{Binding ShowComingSoonPopupCommand}" CommandParameter="Extra GPU Info" >
+-                        <Image Source="avares://SLimit.Gui/Assets/icons/info-icon.png"/>
+-                        <ToolTip.Tip>
+-                            <StackPanel>
+-                                <TextBlock Text="{x:Static lang:Resources.TooltipExtraGpuInfo}"/>
+-                                <TextBlock>COMING SOON!</TextBlock>
+-                            </StackPanel>
+-                        </ToolTip.Tip>
+-                    </Button>
+-                    <!--kofi-->
+-                    <Button Grid.Row="2" Command="{Binding OpenDefaultBrowserToUrlCommand}" CommandParameter="https://ko-fi.com/ssprea" >
+-                        <Image Source="avares://SLimit.Gui/Assets/icons/coffee-icon5.png"/>
+-                        <ToolTip.Tip>
+-                            <StackPanel>
+-                                <TextBlock Text="{x:Static lang:Resources.TooltipKofiButton}"/>
+-                            </StackPanel>
+-                        </ToolTip.Tip>
+-                    </Button>
+-                    <Button Grid.Row="3" Command="{Binding OpenUsageGraphsWindowCommand}" CommandParameter="{Binding SelectedGpu}" >
+-                        <Image Source="avares://SLimit.Gui/Assets/icons/graph-icon.png"/>
+-                        <ToolTip.Tip>
+-                            <StackPanel>
+-                                <TextBlock Text="{x:Static lang:Resources.TooltipUsageGraphs}"/>
+-                            </StackPanel>
+-                        </ToolTip.Tip>
+-                    </Button>
+-                    <Button Grid.Row="4"  Command="{Binding OpenDefaultBrowserToUrlCommand}" CommandParameter="https://github.com/ssprea/ssprea-nvidia-control/wiki">
+-                        <Image Source="avares://SLimit.Gui/Assets/icons/help-icon.png"/>
+-                        <ToolTip.Tip>
+-                            <StackPanel>
+-                                <TextBlock Text="{x:Static lang:Resources.TooltipGuide}"/>
+-                            </StackPanel>
+-                        </ToolTip.Tip>
+-                    </Button>
+-                </UniformGrid>
+-                
+-            </Border>
+-            
+-        </Grid>
+-    
+-    
+-    
+-    
+-    
++                                    <TextBlock Classes="cardTitle" Text="Experten-Tuning (Silicon-Tuner)"/>
++                                    <TextBlock Classes="cardSub" Text="Tiefe NVAPI-Regler. Beeinflussen direkt die Stabilität."/>
++                                    <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="8" ColumnSpacing="8" Margin="0,8,0,0">
++                                        <TextBlock Grid.Row="0" Classes="metricLabel" Text="XBAR-Offset"/>
++                                        <NumericUpDown Grid.Row="0" Grid.Column="1" Value="{Binding TunerXbarOffsetMhz, Mode=TwoWay, FallbackValue=0, Converter={StaticResource EmptyNumericConverter}}" Minimum="0" Maximum="240" FormatString="0"/>
++                                        <TextBlock Grid.Row="1" Classes="metricLabel" Text="XBAR-Ratio"/>
++                                        <NumericUpDown Grid.Row="1" Grid.Column="1" Value="{Binding TunerXbarRatio, Mode=TwoWay, FallbackValue=0, Converter={StaticResource EmptyNumericConverter}}" Minimum="0.95" Maximum="1.05" FormatString="0.###"/>
++                                        <TextBlock Grid.Row="2" Classes="metricLabel" Text="Therm-Ziel"/>
++                                        <NumericUpDown Grid.Row="2" Grid.Column="1" Value="{Binding TunerThermTargetC, Mode=TwoWay, FallbackValue=0, Converter={StaticResource EmptyNumericConverter}}" Minimum="65" Maximum="90" FormatString="0"/>
++                                        <TextBlock Grid.Row="3" Classes="metricLabel" Text="NVVDD-Ziel"/>
++                                        <NumericUpDown Grid.Row="3" Grid.Column="1" Value="{Binding TunerNvvddTargetMv, Mode=TwoWay, FallbackValue=1081.25, Converter={StaticResource EmptyNumericConverter}}" Minimum="{Binding TunerNvvddMinMv}" Maximum="1125" FormatString="0.##"/>
++                                        <TextBlock Grid.Row="4" Classes="metricLabel" Text="MSVDD-Ziel"/>
++                                        <NumericUpDown Grid.Row="4" Grid.Column="1" Value="{Binding TunerMsvddTargetMv, Mode=TwoWay, FallbackValue=1081.25, Converter={StaticResource EmptyNumericConverter}}" Minimum="{Binding TunerMsvddMinMv}" Maximum="1125" FormatString="0.##"/>
++                                        <TextBlock Grid.Row="5" Classes="metricLabel" Text="Undervolt"/>
++                                        <CheckBox Grid.Row="5" Grid.Column="1" IsChecked="{Binding TunerAllowUndervolt}" VerticalAlignment="Center"/>
++                                    </Grid>
++                                    <Button Classes="accent" HorizontalAlignment="Left" Margin="0,12,0,0"
++                                            Command="{Binding ApplyTunerKnobsCommand}" Content="Knobs anwenden"/>
++                                </StackPanel>
++                            </ScrollViewer>
++                        </Border>
++                    </Grid>
++                    <Grid Grid.Column="1" RowDefinitions="*">
++                        <Border Classes="panel" VerticalAlignment="Stretch">
++                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
++                                <StackPanel>
++                                    <TextBlock Classes="cardTitle" Text="Experten-Telemetrie"/>
++                                    <TextBlock Classes="cardSub" Text="Live-Readout der einstellbaren Werte (aktuelle Telemetrie)."/>
++                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="6" Margin="0,6,0,0">
++                                        <TextBlock Grid.Row="0" Classes="metricLabel" Text="NVVDD-Strom"/>
++                                        <TextBlock Grid.Row="0" Grid.Column="1" Classes="metricValue" Text="{Binding TelemNvvddA, StringFormat=\{0:0.00\} A, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="1" Classes="metricLabel" Text="MSVDD-Strom"/>
++                                        <TextBlock Grid.Row="1" Grid.Column="1" Classes="metricValue" Text="{Binding TelemMsvddA, StringFormat=\{0:0.00\} A, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="2" Classes="metricLabel" Text="NVVDD-Max"/>
++                                        <TextBlock Grid.Row="2" Grid.Column="1" Classes="metricValue" Text="{Binding TelemNvvddMaxMv, StringFormat=\{0:0\} mV, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="3" Classes="metricLabel" Text="MSVDD-Max"/>
++                                        <TextBlock Grid.Row="3" Grid.Column="1" Classes="metricValue" Text="{Binding TelemMsvddMaxMv, StringFormat=\{0:0\} mV, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="4" Classes="metricLabel" Text="XBAR-Offset (live)"/>
++                                        <TextBlock Grid.Row="4" Grid.Column="1" Classes="metricValue" Text="{Binding TelemXbarOffsetMhz, StringFormat=\{0:0\} MHz, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="5" Classes="metricLabel" Text="XBAR-Ratio (live)"/>
++                                        <TextBlock Grid.Row="5" Grid.Column="1" Classes="metricValue" Text="{Binding TelemXbarRatio, StringFormat=\{0:0.###\}x, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="6" Classes="metricLabel" Text="Therm-Ziel (live)"/>
++                                        <TextBlock Grid.Row="6" Grid.Column="1" Classes="metricValue" Text="{Binding TelemThermTargetC, StringFormat=\{0:0\} °C, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="7" Classes="metricLabel" Text="NVVDD-Ziel (live)"/>
++                                        <TextBlock Grid.Row="7" Grid.Column="1" Classes="metricValue" Text="{Binding TelemNvvddMv, StringFormat=\{0:0.0\} mV, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="8" Classes="metricLabel" Text="MSVDD-Ziel (live)"/>
++                                        <TextBlock Grid.Row="8" Grid.Column="1" Classes="metricValue" Text="{Binding TelemMsvddMv, StringFormat=\{0:0.0\} mV, FallbackValue=—}"/>
++                                        <TextBlock Grid.Row="9" Classes="metricLabel" Text="MCLK-Offset (live)"/>
++                                        <TextBlock Grid.Row="9" Grid.Column="1" Classes="metricValue" Text="{Binding TelemMclkOffsetMhz, StringFormat=\{0:0\} MHz, FallbackValue=—}"/>
++                                    </Grid>
++                                </StackPanel>
++                            </ScrollViewer>
++                        </Border>
++                    </Grid>
++                </Grid>
++            </TabItem>
+ 
+-</Window>
++        </TabControl>
++    </Grid>
++</Window>
+\ No newline at end of file
+diff --git a/SLimit.Gui/Views/MainWindow.axaml.cs b/SLimit.Gui/Views/MainWindow.axaml.cs
+index 8e13f07..c9e8baa 100644
+--- a/SLimit.Gui/Views/MainWindow.axaml.cs
++++ b/SLimit.Gui/Views/MainWindow.axaml.cs
+@@ -93,6 +93,22 @@ public partial class MainWindow : ReactiveWindow<MainWindowViewModel>
+             if (ViewModel is null)
+                 return;
+             await  ViewModel.LoadedEvent(Design.IsDesignMode);
++
++            // T17: dynamic default size — clamp the window to the screen working area
++            // so the layout always fits and nothing gets clipped on smaller screens.
++            var topLevel = TopLevel.GetTopLevel(this);
++            var screen = topLevel?.Screens?.Primary;
++            if (screen is not null)
++            {
++                var wa = screen.WorkingArea;
++                var targetW = Math.Min(Width, Math.Max(MinWidth, wa.Width - 32));
++                var targetH = Math.Min(Height, Math.Max(MinHeight, wa.Height - 64));
++                if (targetW != Width || targetH != Height)
++                {
++                    Width = targetW;
++                    Height = targetH;
++                }
++            }
+         };
+         
+         SizeChanged += async (_, e) =>
+diff --git a/SLimit.Gui/Views/NewOcProfileWindow.axaml b/SLimit.Gui/Views/NewOcProfileWindow.axaml
+index 81722ee..10cdafe 100644
+--- a/SLimit.Gui/Views/NewOcProfileWindow.axaml
++++ b/SLimit.Gui/Views/NewOcProfileWindow.axaml
+@@ -5,72 +5,54 @@
+         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+         xmlns:system="clr-namespace:System;assembly=System.Runtime"
+         mc:Ignorable="d" d:DesignWidth="400" d:DesignHeight="450"
+-        Width="400" Height="450"
++        Width="400" Height="450" MinWidth="360" MinHeight="320"
+         x:Class="SLimit.Gui.Views.NewOcProfileWindow"
+         x:DataType="vm:NewOcProfileWindowViewModel"
+-        Title="sLimit - Create New Profile">
+-    
+-    
++        Title="sLimit - Create New Profile"
++        Background="#0f0f17">
+ 
+-        <Panel>
+-        <ExperimentalAcrylicBorder IsHitTestVisible="False">
+-            <ExperimentalAcrylicBorder.Material>
+-                <ExperimentalAcrylicMaterial
+-                    BackgroundSource="Digger"
+-                    TintColor="Black"
+-                    TintOpacity="1"
+-                    MaterialOpacity="0.65" />
+-            </ExperimentalAcrylicBorder.Material>
+-        </ExperimentalAcrylicBorder>
+-
+-        <Grid Margin="10"
+-              RowDefinitions="*,10*,*"
+-              >
+-            
+-                <Label HorizontalAlignment="Center" VerticalAlignment="Top">Create new profile</Label>
+-            
+-                <Grid Grid.Row="1"
+-                      RowDefinitions="*,*,*,*,*"
+-                      ColumnDefinitions="2*,*,*">
+-            
+-                
+-                
+-                    <Label Grid.Column="0"  Grid.Row="0">Name:</Label>
+-                    <Label Grid.Column="0"  Grid.Row="1">Gpu Clock Offset:</Label>
+-                    <Label Grid.Column="0"  Grid.Row="2">Memory Clock Offset:</Label>
+-                    <Label Grid.Column="0"  Grid.Row="3">Power Limit:</Label>
+-                    <Label Grid.Column="0"  Grid.Row="4">Fan curve profile:</Label>
+-                        
+-                    <TextBox Text="{Binding Name}" Grid.Column="1"  Grid.Row="0" VerticalAlignment="Top"></TextBox>
+-                    <Slider Value="{Binding GpuClockOffsetSliderValue}" Minimum="0" Maximum="500" Grid.Column="1" Grid.Row="1"></Slider>
+-                    <Slider Value="{Binding MemClockOffsetSliderValue}" Minimum="0" Maximum="2000" Grid.Column="1" Grid.Row="2"></Slider>
+-                    <Slider Value="{Binding PowerLimitSliderValue}" Minimum="0" Maximum="{Binding SelectedGpu.GpuPowerLimitMaxMilliW, FallbackValue=0}" Grid.Column="1"  Grid.Row="3"></Slider>
+-                    
+-                    <ComboBox ItemsSource="{Binding FanCurvesList}" SelectedItem="{Binding SelectedFanCurve}" Grid.Row="4" Grid.Column="1" SelectedIndex="1" VerticalAlignment="Top" HorizontalAlignment="Left">
+-                        <ComboBox.ItemTemplate>
+-                            <DataTemplate>
+-                                <Label Content="{Binding Name} " />
+-                            </DataTemplate>
+-                        </ComboBox.ItemTemplate>
+-                    </ComboBox>
+-                    
+-                    <Label Grid.Column="2"  Grid.Row="0" HorizontalAlignment="Center" Content="{Binding Name}"></Label>
+-                    <Label Grid.Column="2"  Grid.Row="1" HorizontalAlignment="Center" Content="{Binding GpuClockOffsetSliderValue, StringFormat=\{0:0\}}"></Label>
+-                    <Label Grid.Column="2"  Grid.Row="2" HorizontalAlignment="Center" Content="{Binding MemClockOffsetSliderValue, StringFormat=\{0:0\}}"></Label>
+-                    <Label Grid.Column="2"  Grid.Row="3" HorizontalAlignment="Center" Content="{Binding PowerLimitSliderValue, StringFormat=\{0:0\}}"></Label>
++    <Design.DataContext>
++        <vm:NewOcProfileWindowViewModel/>
++    </Design.DataContext>
+ 
++    <!-- T17: opaque (kein Acrylic) + dynamisch (Star-Rows, Min-Größen). -->
++    <Grid Margin="10"
++          RowDefinitions="*,10*,*"
++          >
++        
++            <Label HorizontalAlignment="Center" VerticalAlignment="Top">Create new profile</Label>
++        
++            <Grid Grid.Row="1"
++                  RowDefinitions="*,*,*,*,*"
++                  ColumnDefinitions="2*,*,*">
++    
++                <Label Grid.Column="0"  Grid.Row="0">Name:</Label>
++                <Label Grid.Column="0"  Grid.Row="1">Gpu Clock Offset:</Label>
++                <Label Grid.Column="0"  Grid.Row="2">Memory Clock Offset:</Label>
++                <Label Grid.Column="0"  Grid.Row="3">Power Limit:</Label>
++                <Label Grid.Column="0"  Grid.Row="4">Fan curve profile:</Label>
+                     
++                <TextBox Text="{Binding Name}" Grid.Column="1"  Grid.Row="0" VerticalAlignment="Top"></TextBox>
++                <Slider Value="{Binding GpuClockOffsetSliderValue}" Minimum="0" Maximum="500" Grid.Column="1" Grid.Row="1"></Slider>
++                <Slider Value="{Binding MemClockOffsetSliderValue}" Minimum="0" Maximum="2000" Grid.Column="1" Grid.Row="2"></Slider>
++                <Slider Value="{Binding PowerLimitSliderValue}" Minimum="0" Maximum="{Binding SelectedGpu.GpuPowerLimitMaxMilliW, FallbackValue=0}" Grid.Column="1"  Grid.Row="3"></Slider>
+                 
++                <ComboBox ItemsSource="{Binding FanCurvesList}" SelectedItem="{Binding SelectedFanCurve}" Grid.Row="4" Grid.Column="1" SelectedIndex="1" VerticalAlignment="Top" HorizontalAlignment="Left">
++                    <ComboBox.ItemTemplate>
++                        <DataTemplate>
++                            <Label Content="{Binding Name} " />
++                        </DataTemplate>
++                    </ComboBox.ItemTemplate>
++                </ComboBox>
+                 
+-                </Grid>
+-            
+-            <Button Grid.Row="2" Command="{Binding CreateProfileCommand}" VerticalAlignment="Bottom" HorizontalAlignment="Right">Save</Button>
+-            <Button Grid.Row="2" Command="{Binding CancelButtonCommand}" CommandParameter="" VerticalAlignment="Bottom" HorizontalAlignment="Left">Cancel</Button>
+-        </Grid>
++                <Label Grid.Column="2"  Grid.Row="0" HorizontalAlignment="Center" Content="{Binding Name}"></Label>
++                <Label Grid.Column="2"  Grid.Row="1" HorizontalAlignment="Center" Content="{Binding GpuClockOffsetSliderValue, StringFormat=\{0:0\}}"></Label>
++                <Label Grid.Column="2"  Grid.Row="2" HorizontalAlignment="Center" Content="{Binding MemClockOffsetSliderValue, StringFormat=\{0:0\}}"></Label>
++                <Label Grid.Column="2"  Grid.Row="3" HorizontalAlignment="Center" Content="{Binding PowerLimitSliderValue, StringFormat=\{0:0\}}"></Label>
++            </Grid>
+         
+-    </Panel>
+-    
+-    
+-    
+-    
+-</Window>
++        <Button Grid.Row="2" Command="{Binding CreateProfileCommand}" VerticalAlignment="Bottom" HorizontalAlignment="Right">Save</Button>
++        <Button Grid.Row="2" Command="{Binding CancelButtonCommand}" CommandParameter="" VerticalAlignment="Bottom" HorizontalAlignment="Left">Cancel</Button>
++    </Grid>
++
++</Window>
+\ No newline at end of file
+diff --git a/SLimit.Gui/Views/SettingsMainWindow.axaml b/SLimit.Gui/Views/SettingsMainWindow.axaml
+index cd9425c..ac7cd01 100644
+--- a/SLimit.Gui/Views/SettingsMainWindow.axaml
++++ b/SLimit.Gui/Views/SettingsMainWindow.axaml
+@@ -6,7 +6,7 @@
+         xmlns:system="clr-namespace:System;assembly=System.Runtime"
+         xmlns:lang="clr-namespace:SLimit.Gui.Lang"
+         mc:Ignorable="d" d:DesignWidth="400" d:DesignHeight="450"
+-        Width="590" Height="650"
++        Width="590" Height="650" MinWidth="500" MinHeight="400"
+         x:Class="SLimit.Gui.Views.SettingsMainWindow"
+         x:DataType="vm:SettingsMainWindowViewModel"
+         Background="{DynamicResource BackgroundBrushOpaque}"
+diff --git a/SLimit.Gui/Views/SudoPasswordRequestWindow.axaml b/SLimit.Gui/Views/SudoPasswordRequestWindow.axaml
+index c2eb70e..17896b6 100644
+--- a/SLimit.Gui/Views/SudoPasswordRequestWindow.axaml
++++ b/SLimit.Gui/Views/SudoPasswordRequestWindow.axaml
+@@ -6,7 +6,7 @@
+         x:DataType="vm:SudoPasswordRequestWindowViewModel"
+         xmlns:system="clr-namespace:System;assembly=System.Runtime"
+         mc:Ignorable="d" d:DesignWidth="670" d:DesignHeight="200"
+-        Width="670" Height="200"
++        Width="670" Height="200" MinWidth="500" MinHeight="180"
+         x:Class="SLimit.Gui.Views.SudoPasswordRequestWindow"
+         Title="sLimit - Sudo Password Request"
+         Background="Transparent"
+diff --git a/SLimit.Gui/Views/UsageGraphsWindow.axaml b/SLimit.Gui/Views/UsageGraphsWindow.axaml
+index 4e6aad0..0fdedf8 100644
+--- a/SLimit.Gui/Views/UsageGraphsWindow.axaml
++++ b/SLimit.Gui/Views/UsageGraphsWindow.axaml
+@@ -2,7 +2,7 @@
+         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+-        mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="1000" Width="800" Height="1000"
++        mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="1000" Width="800" Height="1000" MinWidth="500" MinHeight="400"
+         x:Class="SLimit.Gui.Views.UsageGraphsWindow"
+         xmlns:vm="using:SLimit.Gui.ViewModels"
+         x:DataType="vm:UsageGraphsWindowViewModel"

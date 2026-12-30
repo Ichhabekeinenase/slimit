@@ -1,4 +1,5 @@
 using System.Text;
+using GpuSSharp.Libs.Nvapi;
 using GpuSSharp.Libs.Nvml.NvmlTypes;
 using GpuSSharp.Types;
 
@@ -29,7 +30,7 @@ namespace GpuSSharp.Libs.Nvml;
         private NvmlPciInfo PciInfo { get; set; }
         public GpuVendor Vendor => GpuVendor.Nvidia;
 
-        public GpuCapabilities Capabilities { get; } = new GpuCapabilities(GpuClockTuningMode.Offset, GpuClockTuningMode.Offset, false,false,true,true);
+        public GpuCapabilities Capabilities { get; }
 
         private void ReadFixedProperties()
         {
@@ -136,7 +137,16 @@ namespace GpuSSharp.Libs.Nvml;
             
             //Read fixed values
             ReadFixedProperties();
-            
+
+            // NVVDD voltage-rail tuning via NVAPI (VoltVoltRails*) when available.
+            // Capabilities.GpuVoltageOffset gates the GUI voltage control; limits feed
+            // the NumericUpDown/Slider bounds. Offsets are mV above stock NVVDD
+            // (1081.25 mV), snapped to the 6.25 mV PWM step.
+            bool voltRails = NvapiVoltRails.IsAvailable;
+            Capabilities = new GpuCapabilities(GpuClockTuningMode.Offset, GpuClockTuningMode.Offset, voltRails, false, true, true);
+            VoltageCoreMinOffsetMv = 0;
+            VoltageCoreMaxOffsetMv = voltRails ? NvapiVoltRails.NvvddMaxOffsetMvNoOcp : 0;
+
         }
 
         public GpuMetrics GetMetrics()
@@ -147,7 +157,21 @@ namespace GpuSSharp.Libs.Nvml;
 
             var coreClockOffsets = GetClockOffsets(NvmlClockType.NVML_CLOCK_GRAPHICS, NvmlPStates.NVML_PSTATE_0).Item2;
             var memClockOffsets = GetClockOffsets(NvmlClockType.NVML_CLOCK_MEM, NvmlPStates.NVML_PSTATE_0).Item2;
-            
+
+            // Applied NVVDD offset (mV) read back from the NVAPI volt-rail control buffer.
+            int appliedCoreVoltOffsetMv = 0;
+            if (NvapiVoltRails.IsAvailable)
+            {
+                IntPtr voltGpu = NvapiVoltRails.GetGpuHandle(DeviceIndex);
+                if (voltGpu != IntPtr.Zero)
+                {
+                    lock (_voltLock)
+                    {
+                        appliedCoreVoltOffsetMv = NvapiVoltRails.ReadAppliedNvvddDeltaUv(voltGpu, _voltCtlBuf) / 1000;
+                    }
+                }
+            }
+
             
             return new GpuMetrics(
                 GetCurrentClock(NvmlClockType.NVML_CLOCK_GRAPHICS).Item2,
@@ -172,7 +196,8 @@ namespace GpuSSharp.Libs.Nvml;
                 new GpuFansMetrics(GetFansSpeeds()),
                 (uint)coreClockOffsets.ClockOffsetMHz,
                 (uint)memClockOffsets.ClockOffsetMHz,
-                0,0,0,0
+                0,0,
+                appliedCoreVoltOffsetMv, 0
                 
                 );
         }
@@ -231,11 +256,30 @@ namespace GpuSSharp.Libs.Nvml;
             return SetPowerLimit(limitMw) == NvmlReturnCode.NVML_SUCCESS;
         }
 
+        private readonly byte[] _voltCtlBuf = new byte[NvapiVoltRails.BUF_SIZE];
+        private readonly byte[] _voltStatBuf = new byte[NvapiVoltRails.BUF_SIZE];
+        private readonly object _voltLock = new();
+
         public bool SetCoreVoltageOffset(int voltageOffset)
         {
-            return false;
-            
-            // throw new NotImplementedException("Voltage offset is currently not supported on NVidia GPUs");
+            if (!NvapiVoltRails.IsAvailable)
+                return false;
+
+            IntPtr gpu = NvapiVoltRails.GetGpuHandle(DeviceIndex);
+            if (gpu == IntPtr.Zero)
+                return false;
+
+            // voltageOffset = mV above stock NVVDD (1081.25 mV). Snapped to the
+            // 6.25 mV PWM step, clamped to [stock, 1125 mV]; >1100 mV needs the
+            // Stage-2 VIX OCP (refused here, mirrors the silicon tuner).
+            double targetMv = NvapiVoltRails.StockRelMv + voltageOffset;
+
+            lock (_voltLock)
+            {
+                var (ok, msg) = NvapiVoltRails.SetNvvddTargetMv(gpu, _voltCtlBuf, _voltStatBuf, targetMv);
+                Console.WriteLine($"NvmlGpu SetCoreVoltageOffset(offset={voltageOffset} mV, target={targetMv} mV): {msg}");
+                return ok;
+            }
         }
 
         public bool SetMemoryVoltageOffset(int voltageOffset)

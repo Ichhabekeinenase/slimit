@@ -6,7 +6,7 @@
         xmlns:system="clr-namespace:System;assembly=System.Runtime"
         xmlns:lang="clr-namespace:SLimit.Gui.Lang"
         mc:Ignorable="d" d:DesignWidth="400" d:DesignHeight="450"
-        Width="590" Height="650"
+        Width="590" Height="650" MinWidth="500" MinHeight="400"
         x:Class="SLimit.Gui.Views.SettingsMainWindow"
         x:DataType="vm:SettingsMainWindowViewModel"
         Background="{DynamicResource BackgroundBrushOpaque}"

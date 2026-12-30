@@ -98,7 +98,7 @@ public static class StartupProfiles
             success &= gpu.SetMemTuning(profile.MemClockTune);
             success &= gpu.SetGpuPowerLimit(profile.PowerLimitMw);
             
-            if (gpu.Vendor == GpuVendor.Amd)
+            if (gpu.Capabilities.GpuVoltageOffset)
                 success &= gpu.SetCoreVoltageOffset(profile.CoreVoltageOffsetMv);
             
             if (success)

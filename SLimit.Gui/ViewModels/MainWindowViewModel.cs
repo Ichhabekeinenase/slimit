@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -10,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
 using Avalonia;
+using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using DynamicData;
@@ -71,13 +73,106 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
     [ObservableProperty] private string _currentNvidiaDriverVersion = "Unknown";
     [ObservableProperty] private bool _isFanCurveIncludedInProfileChecked = true;
     // [ObservableProperty] private OcProfile? _tunerCurrentEditingProfile;
-    [ObservableProperty] private ulong _tunerCurrentCoreOffset;
+    // T18: int (not ulong) — NumericUpDown feeds double?; null-safe via EmptyNumericConverter.
+    [ObservableProperty] private int _tunerCurrentCoreOffset;
     [ObservableProperty] private ulong _tunerCurrentCoreMinClock;
-    [ObservableProperty] private ulong _tunerCurrentMemoryOffset;
+    [ObservableProperty] private int _tunerCurrentMemoryOffset;
     [ObservableProperty] private ulong _tunerCurrentMemoryMinClock;
     [ObservableProperty] private uint _tunerCurrentPowerLimitMw;
     [ObservableProperty] private int _tunerCurrentVoltageOffsetMv;
     [ObservableProperty] private string _tunerCurrentProfileName = "";
+
+    // Tuner-knob bridge (NVAPI domain via daemon -> ga102_tuner_linux.py).
+    [ObservableProperty] private int _tunerXbarOffsetMhz;
+    [ObservableProperty] private double _tunerXbarRatio = 0.95;
+    [ObservableProperty] private int _tunerMclkOffsetMhz;
+    [ObservableProperty] private double _tunerThermTargetC = 83.0;
+    [ObservableProperty] private double _tunerNvvddTargetMv = 1081.25;
+    [ObservableProperty] private bool _tunerAllowStockOcp;
+    [ObservableProperty] private bool _tunerAllowUndervolt;
+    // T14: MSVDD rail target (daemon -> tuner --msdd-mv; undervolt shares TunerAllowUndervolt).
+    [ObservableProperty] private double _tunerMsvddTargetMv = 1081.25;
+    // T19: undervolt lowers the knob floor to the rail vmin (NVVDD 712.5 / MSVDD 731.25);
+    // stock = 1081. Bound to the NumericUpDown Minimum so <1081 becomes reachable with UV on.
+    [ObservableProperty] private double _tunerNvvddMinMv = 1081.0;
+    [ObservableProperty] private double _tunerMsvddMinMv = 1081.0;
+
+    partial void OnTunerAllowUndervoltChanged(bool value)
+    {
+        TunerNvvddMinMv = value ? 712.5 : 1081.0;
+        TunerMsvddMinMv = value ? 731.25 : 1081.0;
+    }
+
+    // T14: fan speed by mem temp (daemon reads GDDR6X temp via tuner telemetry).
+    [ObservableProperty] private uint _fanMemTempTargetPct = 40;
+    [ObservableProperty] private uint _fanMemTempRampStartC = 55;
+    [ObservableProperty] private uint _fanMemTempRampEndC = 90;
+
+    // T18: fan policy — follow the HIGHEST temp (max of core/hotspot/GDDR6X).
+    // T19: fan temp-source selection — 3 checkboxes; 1=single, 2=max(2), 3=auto→highest.
+    [ObservableProperty] private bool _fanSourceCore = true;
+    [ObservableProperty] private bool _fanSourceHotspot = true;
+    [ObservableProperty] private bool _fanSourceMem = true;
+
+    // Startup-sync flags: knob inputs get seeded from live values once per session.
+    private bool _knobsSyncedFromTelemetry;
+    private bool _powerLimitSynced;
+
+    // Tuner live telemetry (parsed from daemon GpuGetTunerTelemetry).
+    [ObservableProperty] private double _telemGpcMhz;
+    [ObservableProperty] private double _telemXbarMhz;
+    [ObservableProperty] private double _telemSysMhz;
+    [ObservableProperty] private double _telemDramMhz;
+    [ObservableProperty] private double _telemNvvddMv;
+    // T18: actual rail voltage (curr_mv) — reporting vs. target (rel_mv).
+    [ObservableProperty] private double _telemNvvddCurrMv;
+    [ObservableProperty] private double _telemNvvddMaxMv;
+    [ObservableProperty] private double _telemMsvddMv;
+    // T18: actual rail voltage (curr_mv) — reporting vs. target (rel_mv).
+    [ObservableProperty] private double _telemMsvddCurrMv;
+    [ObservableProperty] private double _telemMsvddMaxMv;
+    [ObservableProperty] private double _telemGddr6xC;
+    [ObservableProperty] private double _telemTgpW;
+    [ObservableProperty] private double _telemNvvddA;
+    [ObservableProperty] private double _telemMsvddA;
+    // T19: live readout of tuner knobs the expert tab adjusts (actual set values, telemetry poll).
+    [ObservableProperty] private double _telemXbarOffsetMhz;
+    [ObservableProperty] private double _telemXbarRatio;
+    [ObservableProperty] private double _telemMclkOffsetMhz;
+    [ObservableProperty] private double _telemThermTargetC;
+    [ObservableProperty] private bool _telemAvailable;
+
+    // T18: status page — power limit in W and fan speed % (live, Afterburner-style).
+    [ObservableProperty] private double _telemPowerLimitW;
+    [ObservableProperty] private uint _telemFanPct;
+
+    // T15: expert mode toggle (deep raw controls) + GPU hotspot telemetry.
+    [ObservableProperty] private bool _isExpertMode;
+    [ObservableProperty] private double _telemHotspotC;
+
+    // T16: main tab navigation (Übersicht/Tuning/Fan/Telemetrie/Experte).
+    [ObservableProperty] private int _selectedMainTab;
+
+    partial void OnIsExpertModeChanged(bool value)
+    {
+        // T18: Experte tab = index 3 (Status/Tuning/Fan/Experte); keep the selection valid.
+        if (!value && SelectedMainTab >= 3)
+            SelectedMainTab = 0;
+    }
+
+    // T15: user-friendly mem-temp fan curve editor (temp C -> fan % points).
+    // Sensible default curve; user edits points in the GUI.
+    [ObservableProperty] private ObservableCollection<MemTempFanPointViewModel> _memTempFanPoints = new()
+    {
+        new MemTempFanPointViewModel(40, 30),
+        new MemTempFanPointViewModel(60, 50),
+        new MemTempFanPointViewModel(75, 75),
+        new MemTempFanPointViewModel(85, 100),
+    };
+
+    // T15: currently selected curve point (for the remove button in the editor).
+    [ObservableProperty] private MemTempFanPointViewModel? _selectedMemTempFanPoint;
+
     [ObservableProperty] private string _currentlyLoadedGuiName = "Default";
     [ObservableProperty] private string _selectedLocalizerLang = "it";
     [ObservableProperty] private ObservableCollection<string> _localizerLangs = new (["it","en"]);
@@ -383,6 +478,9 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
         IsTunerMemOverdrive = SelectedGpu?.Capabilities.MemoryClockTuningMode == GpuClockTuningMode.Overdrive;
         
         IsTunerMemRange = SelectedGpu?.Capabilities.MemoryClockTuningMode == GpuClockTuningMode.ClockRange;
+
+        // Start live tuner telemetry polling (clocks/voltages/temps/power via daemon -> tuner).
+        StartTunerTelemetryPolling(value);
         
         
         
@@ -394,9 +492,18 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
             if (args is not GpuMetricsUpdatedEventArgs gpuMetricsArgs) return;
 
             var gpuMetrics = gpuMetricsArgs.NewMetrics;
-            
-            
-            
+
+            // T18: status-page live values — power limit in W, fan speed in %.
+            TelemPowerLimitW = gpuMetrics.PowerLimitCurrentMilliW / 1000.0;
+            TelemFanPct = gpuMetrics.FansSpeedPercent.Fan0Speed;
+
+            // T14 startup sync: power-limit knob reflects the LIVE NVML power limit once.
+            if (!_powerLimitSynced && gpuMetrics.PowerLimitCurrentMilliW > 0)
+            {
+                _powerLimitSynced = true;
+                TunerCurrentPowerLimitMw = gpuMetrics.PowerLimitCurrentMilliW;
+            }
+
             lock (GraphSyncObject)
             {
                 
@@ -419,6 +526,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
         await MessageBoxManager.GetMessageBoxStandard("Coming soon!", $"{featureName}: Coming Soon!",ButtonEnum.Ok,Icon.Forbidden).ShowAsync();
     }
     
+    [RelayCommand]
     public void ResetTunerOptions()
     {
         if (SelectedGpu is null)
@@ -437,6 +545,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
     }
     
     
+    [RelayCommand]
     public async Task DeleteSelectedFanProfile()
     {
         if (SelectedFanCurve is null)
@@ -481,6 +590,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
 
     
     
+    [RelayCommand]
     public async Task SaveTempTunerSettingsToProfileAndUpdateFileAsync()
     {
         if (string.IsNullOrEmpty(TunerCurrentProfileName) || string.IsNullOrWhiteSpace(TunerCurrentProfileName))
@@ -516,14 +626,14 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
         
         
         if (tunerCurrentEditingProfile.GpuClockTune is GpuClockTune.ClockRange range)
-            TunerCurrentCoreOffset = range.MaxMhz;
+            TunerCurrentCoreOffset = (int)range.MaxMhz;
         if (tunerCurrentEditingProfile.GpuClockTune is GpuClockTune.Offset offset)
-            TunerCurrentCoreOffset = (ulong)offset.OffsetMhz;
+            TunerCurrentCoreOffset = (int)offset.OffsetMhz;
         
         if (tunerCurrentEditingProfile.MemClockTune is GpuClockTune.ClockRange rangem)
-            TunerCurrentMemoryOffset = rangem.MaxMhz;
+            TunerCurrentMemoryOffset = (int)rangem.MaxMhz;
         if (tunerCurrentEditingProfile.MemClockTune is GpuClockTune.Offset offsetm)
-            TunerCurrentMemoryOffset = (ulong)offsetm.OffsetMhz;
+            TunerCurrentMemoryOffset = (int)offsetm.OffsetMhz;
         
         TunerCurrentVoltageOffsetMv = tunerCurrentEditingProfile.CoreVoltageOffsetMv;
         
@@ -596,6 +706,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
     }
     
 
+    [RelayCommand]
     public async Task OnLoadProfileButtonClicked()
     {
         if (SelectedGpu is null)
@@ -936,6 +1047,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
     }
     
 
+    [RelayCommand]
     public async Task DeleteOcProfile()
     {
         if (SelectedOcProfile is null)
@@ -961,11 +1073,248 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
         await OcProfileParameterApplyCommand(SelectedOcProfile);
     }
 
+    [RelayCommand]
     public async Task ApplyTempTunerSettings()
     {
         
         await OcProfileParameterApplyCommand(new OcProfile(TunerCurrentProfileName, TunerCoreValueToClockTune(),
             TunerMemoryValueToClockTune(), TunerCurrentPowerLimitMw,TunerCurrentVoltageOffsetMv,0, IsFanCurveIncludedInProfileChecked ? SelectedFanCurve?.BaseFanCurve : null));
+        // T20: Mem-OC (MCLK offset) folded into the main apply — the unified "Anwenden"
+        // applies all pending tuning changes (incl. Speichertakt/MCLK); no separate button.
+        // Tuner MCLK domain (rail write), consistent with the working Mem-OC path.
+        if (SelectedGpu is not null)
+        {
+            var gpu = SelectedGpu;
+            await Task.Run(() => gpu.ApplyTunerKnobs(null, null, TunerMclkOffsetMhz, null, null, null, false, false));
+        }
+    }
+
+    // Tuner-knob bridge apply (NVAPI domain via daemon -> ga102_tuner_linux.py).
+    [RelayCommand]
+    public async Task ApplyTunerKnobs()
+    {
+        if (SelectedGpu is null) return;
+
+        var gpu = SelectedGpu;
+        // T20: clamp XBAR ratio to the tuner hard-clamp [0.95, 1.05]. Telemetry readback can
+        // seed 0.94995 (real register value) which the tuner REFUSES -> whole apply dies and
+        // the XBAR offset never applies ("nichts passiert").
+        double ratio = Math.Clamp(TunerXbarRatio, 0.95, 1.05);
+        await Task.Run(() => gpu.ApplyTunerKnobs(
+            TunerXbarOffsetMhz, ratio, TunerMclkOffsetMhz,
+            TunerThermTargetC, TunerNvvddTargetMv, TunerMsvddTargetMv,
+            TunerAllowStockOcp, TunerAllowUndervolt));
+    }
+
+    // T17: apply ONLY the MCLK (memory clock) offset knob — from the main Tuning
+    // tab, so MemClock is a regular tuning control (not expert-gated).
+    [RelayCommand]
+    public async Task ApplyMemClockOffset()
+    {
+        if (SelectedGpu is null) return;
+        var gpu = SelectedGpu;
+        await Task.Run(() => gpu.ApplyTunerKnobs(null, null, TunerMclkOffsetMhz, null, null, null, false, false));
+    }
+
+    // T18: "Alles auf Stock" — reset ALL tuner knobs to stock (tuner --reset values:
+    // XBAR=0, XBAR-ratio=0.95, MCLK=0, NVVDD/MSVDD=1081.25 mV, therm=83 °C).
+    // Power-limit stays in the VBIOS/NVML domain (not a tuner knob) — documented.
+    [RelayCommand]
+    public async Task ResetAllToStock()
+    {
+        if (SelectedGpu is null) return;
+        var gpu = SelectedGpu;
+        await Task.Run(() => gpu.ApplyTunerKnobs(0, 0.95, 0, 83.0, 1081.25, 1081.25, false, false));
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            TunerXbarOffsetMhz = 0;
+            TunerXbarRatio = 0.95;
+            TunerMclkOffsetMhz = 0;
+            TunerThermTargetC = 83.0;
+            TunerNvvddTargetMv = 1081.25;
+            TunerMsvddTargetMv = 1081.25;
+        });
+    }
+
+    // T14: mem-temp fan apply/reset.
+    [RelayCommand]
+    public async Task ApplyMemTempFan()
+    {
+        if (SelectedGpu is null) return;
+        var gpu = SelectedGpu;
+        await Task.Run(() => gpu.ApplyMemTempFan(FanMemTempTargetPct, FanMemTempRampStartC, FanMemTempRampEndC));
+    }
+
+    [RelayCommand]
+    public async Task ResetMemTempFan()
+    {
+        if (SelectedGpu is null) return;
+        var gpu = SelectedGpu;
+        await Task.Run(() => gpu.ApplyAutoSpeedToAllFans());
+    }
+
+    // T15: user-friendly mem-temp fan curve editor (temp C -> fan % points).
+    [RelayCommand]
+    public void AddMemTempFanPoint()
+    {
+        uint maxTemp = MemTempFanPoints.Count > 0 ? MemTempFanPoints.Max(p => p.TempC) : 0;
+        uint newTemp = Math.Min(100, maxTemp + 5);
+        MemTempFanPoints.Add(new MemTempFanPointViewModel(newTemp, 50));
+    }
+
+    [RelayCommand]
+    public void RemoveMemTempFanPoint(MemTempFanPointViewModel? point)
+    {
+        if (point is not null)
+            MemTempFanPoints.Remove(point);
+    }
+
+    [RelayCommand]
+    public async Task ApplyMemTempFanCurve()
+    {
+        if (SelectedGpu is null) return;
+        var gpu = SelectedGpu;
+        var points = MemTempFanPoints
+            .OrderBy(p => p.TempC)
+            .Select(p => (p.TempC, p.FanPct))
+            .ToList();
+        if (points.Count == 0) return;
+        // T19: source selection — 1=single, 2=max(2), 3=auto→highest (temp_source=1).
+        var picked = new List<int>();
+        if (FanSourceCore) picked.Add(2);
+        if (FanSourceHotspot) picked.Add(3);
+        if (FanSourceMem) picked.Add(0);
+        int tempSource, tempSource2 = -1;
+        if (picked.Count == 0) tempSource = 1;                       // fallback: highest
+        else if (picked.Count == 1) tempSource = picked[0];          // single source
+        else if (picked.Count == 2) { tempSource = picked[0]; tempSource2 = picked[1]; }  // max of 2
+        else tempSource = 1;                                         // 3 sources → auto-switch highest
+        await Task.Run(() => gpu.ApplyMemTempFanCurve(points, tempSource, tempSource2));
+    }
+
+    // T15: reset the memory (MCLK) offset back to 0 (NVAPI tuner domain).
+    [RelayCommand]
+    public async Task ResetMemClockOffset()
+    {
+        if (SelectedGpu is null) return;
+        var gpu = SelectedGpu;
+        await Task.Run(() => gpu.ResetMclkOffset());
+    }
+
+    private CancellationTokenSource? _telemetryCts;
+
+    private void StartTunerTelemetryPolling(GpuViewModel gpu)
+    {
+        _telemetryCts?.Cancel();
+        _telemetryCts = new CancellationTokenSource();
+        var ct = _telemetryCts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1.0));
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                string? json;
+                try { json = await Task.Run(() => gpu.GetTunerTelemetryJson(), ct); }
+                catch { json = null; }
+
+                if (json is null)
+                {
+                    await Dispatcher.UIThread.InvokeAsync(() => TelemAvailable = false);
+                    continue;
+                }
+
+                try
+                {
+                    var d = JObject.Parse(json);
+                    var clocks = d["clocks"];
+                    var volt = d["volt_status"];
+                    var tele = d["telemetry"];
+
+                    double gpc = (double?)clocks?["GPC"]?["prog_mhz"] ?? 0;
+                    double xbar = (double?)clocks?["XBAR"]?["prog_mhz"] ?? 0;
+                    double sys = (double?)clocks?["SYS"]?["prog_mhz"] ?? 0;
+                    double dram = (double?)clocks?["DRAM"]?["prog_mhz"] ?? 0;
+                    double nvvdd = (double?)volt?["NVVDD"]?["rel_mv"] ?? 0;
+                    double nvvddCurr = (double?)volt?["NVVDD"]?["curr_mv"] ?? 0;
+                    double nvvddMax = (double?)volt?["NVVDD"]?["max_mv"] ?? 0;
+                    double msvdd = (double?)volt?["MSVDD"]?["rel_mv"] ?? 0;
+                    double msvddCurr = (double?)volt?["MSVDD"]?["curr_mv"] ?? 0;
+                    double msvddMax = (double?)volt?["MSVDD"]?["max_mv"] ?? 0;
+                    double gddr6x = (double?)tele?["gddr6x_c"] ?? 0;
+                    double hotspot = (double?)tele?["hotspot_c"] ?? 0;
+                    double tgp = (double?)tele?["tgp_w"] ?? 0;
+                    double nvvddA = (double?)tele?["ch19_nvvdd_a"] ?? 0;
+                    double msvddA = (double?)tele?["ch20_msvdd_a"] ?? 0;
+                    // T19: live readout of tuner knob actuals (XBAR offset/ratio, MCLK offset, therm target).
+                    double xbarOffKhz = (double?)d["clkdom_xbar"]?["freq_khz"] ?? 0;
+                    double xbarRatioVal = (double?)d["clk_prop_xbar_ratio"]?["ratio"] ?? 0;
+                    var memDeltasArr = d["client_vf"]?["mem_deltas_khz"] as JArray;
+                    double mclkOffKhz = memDeltasArr is not null && memDeltasArr.Count > 0 ? (double?)memDeltasArr[memDeltasArr.Count - 1] ?? 0 : 0;
+                    double thermC = (double?)d["therm_target_c"] ?? 0;
+
+                    // T14 startup sync: seed the knob inputs from the LIVE values once,
+                    // so the GUI starts from the actual current state (not defaults).
+                    bool firstSync = !_knobsSyncedFromTelemetry;
+                    double syncXbarOff = 0, syncMclkOff = 0, syncRatio = 0, syncTherm = 0;
+                    uint syncPowerMw = 0;
+                    if (firstSync)
+                    {
+                        syncXbarOff = (double?)d["clkdom_xbar"]?["freq_khz"] ?? 0;
+                        var memDeltas = d["client_vf"]?["mem_deltas_khz"] as JArray;
+                        // MCLK_vf = the LAST mem_deltas element (tuner's own readback, cf. print_status).
+                        syncMclkOff = memDeltas is not null && memDeltas.Count > 0 ? (double?)memDeltas[memDeltas.Count - 1] ?? 0 : 0;
+                        syncRatio = (double?)d["clk_prop_xbar_ratio"]?["ratio"] ?? 0;
+                        syncTherm = (double?)d["therm_target_c"] ?? 0;
+                        syncPowerMw = SelectedGpu?.LatestGpuMetrics?.PowerLimitCurrentMilliW ?? 0;
+                    }
+
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        TelemGpcMhz = gpc;
+                        TelemXbarMhz = xbar;
+                        TelemSysMhz = sys;
+                        TelemDramMhz = dram;
+                        TelemNvvddMv = nvvdd;
+                        TelemNvvddCurrMv = nvvddCurr;
+                        TelemNvvddMaxMv = nvvddMax;
+                        TelemMsvddMv = msvdd;
+                        TelemMsvddCurrMv = msvddCurr;
+                        TelemMsvddMaxMv = msvddMax;
+                        TelemGddr6xC = gddr6x;
+                        TelemHotspotC = hotspot;
+                        TelemTgpW = tgp;
+                        TelemNvvddA = nvvddA;
+                        TelemMsvddA = msvddA;
+                        TelemXbarOffsetMhz = xbarOffKhz / 1000.0;
+                        TelemXbarRatio = xbarRatioVal;
+                        TelemMclkOffsetMhz = mclkOffKhz / 1000.0;
+                        TelemThermTargetC = thermC;
+                        TelemAvailable = true;
+
+                        if (firstSync)
+                        {
+                            _knobsSyncedFromTelemetry = true;
+                            if (syncXbarOff > 0) TunerXbarOffsetMhz = (int)(syncXbarOff / 1000.0);
+                            if (syncMclkOff > 0) TunerMclkOffsetMhz = (int)(syncMclkOff / 1000.0);
+                            if (syncRatio > 0) TunerXbarRatio = Math.Clamp(syncRatio, 0.95, 1.05);
+                            if (syncTherm > 0) TunerThermTargetC = syncTherm;
+                            if (nvvdd > 700) TunerNvvddTargetMv = nvvdd;
+                            if (msvdd > 700) TunerMsvddTargetMv = msvdd;
+                            if (syncPowerMw > 0 && !_powerLimitSynced)
+                            {
+                                _powerLimitSynced = true;
+                                TunerCurrentPowerLimitMw = syncPowerMw;
+                            }
+                        }
+                    });
+                }
+                catch
+                {
+                    await Dispatcher.UIThread.InvokeAsync(() => TelemAvailable = false);
+                }
+            }
+        }, ct);
     }
 
 
