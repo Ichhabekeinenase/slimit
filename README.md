@@ -15,7 +15,12 @@ Inspired by MSI Afterburner, sLimit is a highly customizable GUI overclocking to
 
 ## Screenshots
 
-![Main window](https://i.ibb.co/vxGJnvjn/Schermata-20260810-183314.png)
+Enhanced GUI (GA102 silicon-tuner fork) — live telemetry, NVVDD/MSVDD rail readouts, XBAR/clock telemetry, OC profiles, fan curves, and a Silicon-Tuner expert tab:
+
+![Status](docs/screenshots/status.png)
+![Tuning](docs/screenshots/tuning.png)
+![Fan](docs/screenshots/fan.png)
+![Expert (Silicon-Tuner)](docs/screenshots/experte.png)
 
 ## Requirements
 
