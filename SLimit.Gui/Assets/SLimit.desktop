@@ -4,6 +4,9 @@ Name=sLimit
 GenericName=Unified GPU Manager
 Comment=Unified GPU Manager
 Exec=/usr/local/bin/slimit-gui
+# NVIDIA GLcore segfaults on Xwayland-GLX (libnvidia-glcore.so.620.85.02,
+# "segfault at 4") — use Mesa GLX (llvmpipe) for the Avalonia X11 GUI.
+Env=__GLX_VENDOR_LIBRARY_NAME=mesa
 StartupNotify=true
 Terminal=false
 Icon=slimit
