@@ -141,6 +141,8 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
     [ObservableProperty] private double _telemMclkOffsetMhz;
     [ObservableProperty] private double _telemThermTargetC;
     [ObservableProperty] private bool _telemAvailable;
+    // T23: every NVAPI thermal sensor slot, live ("Name: XX °C" lines).
+    [ObservableProperty] private ObservableCollection<string> _telemThermalSensorLines = new();
 
     // T18: status page — power limit in W and fan speed % (live, Afterburner-style).
     [ObservableProperty] private double _telemPowerLimitW;
@@ -1252,6 +1254,30 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
                     var memDeltasArr = d["client_vf"]?["mem_deltas_khz"] as JArray;
                     double mclkOffKhz = memDeltasArr is not null && memDeltasArr.Count > 0 ? (double?)memDeltasArr[memDeltasArr.Count - 1] ?? 0 : 0;
                     double thermC = (double?)d["therm_target_c"] ?? 0;
+                    // T23: all thermal sensor slots (raw °C) — show every sensor found.
+                    var sensorLines = new List<string>();
+                    var rawArr = tele?["thermal_raw_c"] as JArray;
+                    if (rawArr is not null)
+                    {
+                        for (int si = 0; si < rawArr.Count; si++)
+                        {
+                            double sv = (double?)rawArr[si] ?? 0;
+                            if (sv <= 0) continue;
+                            string sname = si switch
+                            {
+                                0 => "Kern",
+                                1 => "Hotspot",
+                                2 => "Kern (Alt-Sensor)",
+                                3 => "Sensor #3",
+                                4 => "Hotspot (Alt-Sensor)",
+                                5 => "Sensor #5",
+6 => "GDDR6X #1",
+                                7 => "GDDR6X #2",
+                                _ => $"Sensor #{si}",
+                            };
+                            sensorLines.Add($"{sname}: {sv:0.0} °C");
+                        }
+                    }
 
                     // T14 startup sync: seed the knob inputs from the LIVE values once,
                     // so the GUI starts from the actual current state (not defaults).
@@ -1290,6 +1316,8 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
                         TelemXbarRatio = xbarRatioVal;
                         TelemMclkOffsetMhz = mclkOffKhz / 1000.0;
                         TelemThermTargetC = thermC;
+                        TelemThermalSensorLines.Clear();
+                        foreach (var sl in sensorLines) TelemThermalSensorLines.Add(sl);
                         TelemAvailable = true;
 
                         if (firstSync)

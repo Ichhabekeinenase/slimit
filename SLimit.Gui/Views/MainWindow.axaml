@@ -154,14 +154,24 @@
                             <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                                 <StackPanel>
                                     <TextBlock Classes="cardTitle" Text="Temperaturen"/>
-                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="6">
+                                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="6">
                                         <TextBlock Grid.Row="0" Classes="metricLabel" Text="Kern"/>
                                         <TextBlock Grid.Row="0" Grid.Column="1" Classes="metricValue" Text="{Binding SelectedGpu.LatestGpuMetrics.GpuTemperature, StringFormat=\{0:0\} °C, FallbackValue=—}"/>
                                         <TextBlock Grid.Row="1" Classes="metricLabel" Text="Hotspot"/>
                                         <TextBlock Grid.Row="1" Grid.Column="1" Classes="metricValue" Foreground="#e0af68" Text="{Binding TelemHotspotC, StringFormat=\{0:0.0\} °C, FallbackValue=—}"/>
                                         <TextBlock Grid.Row="2" Classes="metricLabel" Text="GDDR6X (Speicher)"/>
                                         <TextBlock Grid.Row="2" Grid.Column="1" Classes="metricValue" Text="{Binding TelemGddr6xC, StringFormat=\{0:0.0\} °C, FallbackValue=—}"/>
+                                        <TextBlock Grid.Row="3" Classes="metricLabel" Text="VRM/MOS"/>
+                                        <TextBlock Grid.Row="3" Grid.Column="1" Classes="metricValue" Text="kein Sensor (GA102)"/>
                                     </Grid>
+                                    <TextBlock Classes="cardSub" Text="Alle NVAPI-Temperatursensoren (live):" Margin="0,8,0,2"/>
+                                    <ItemsControl ItemsSource="{Binding TelemThermalSensorLines}" Margin="0,2,0,0">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Classes="metricLabel" Text="{Binding}"/>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
                                 </StackPanel>
                             </ScrollViewer>
                         </Border>
@@ -491,6 +501,14 @@
                                         <TextBlock Grid.Row="9" Classes="metricLabel" Text="MCLK-Offset (live)"/>
                                         <TextBlock Grid.Row="9" Grid.Column="1" Classes="metricValue" Text="{Binding TelemMclkOffsetMhz, StringFormat=\{0:0\} MHz, FallbackValue=—}"/>
                                     </Grid>
+                                    <TextBlock Classes="cardSub" Text="Alle NVAPI-Temperatursensoren (live):" Margin="0,10,0,2"/>
+                                    <ItemsControl ItemsSource="{Binding TelemThermalSensorLines}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Classes="metricLabel" Text="{Binding}"/>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
                                 </StackPanel>
                             </ScrollViewer>
                         </Border>

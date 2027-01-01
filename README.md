@@ -48,9 +48,6 @@ Currently the latest version that should work on Windows without major problems 
 Currently these features are known to not work on Windows:
   - Startup profile
 
-To run it, download the source code and build manually, then add the snvctl CLI tool exe to the PATH environment variable.
-After that you can just run it as an administrator.
-
 
 -------------------------
 
